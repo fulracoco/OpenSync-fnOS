@@ -371,6 +371,10 @@ func (w *LocalWatcher) isEchoForTask(taskID, absPath string) bool {
 	return written == nil || statLocalPathState(filepath.Clean(absPath)) == *written
 }
 
+func (w *LocalWatcher) suppression(absPath string) (bool, *localPathState) {
+	return w.suppressionForTask("", absPath)
+}
+
 func (w *LocalWatcher) suppressionForTask(taskID, absPath string) (bool, *localPathState) {
 	if w == nil || absPath == "" {
 		return false, nil
