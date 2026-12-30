@@ -21,7 +21,7 @@ func TestOneLocalFolderToManyRemotesModeRules(t *testing.T) {
 		t.Fatalf("Open: %v", err)
 	}
 	defer st.Close()
-	for _, id := range []string{"rem-a", "rem-b", "rem-c"} {
+	for _, id := range []string{"rem-a", "rem-b", "rem-c", "rem-d", "rem-e"} {
 		if err := st.CreateRemote(ctx, cipher, Remote{ID: id, Name: id, Driver: "webdav", Config: map[string]string{}}); err != nil {
 			t.Fatalf("CreateRemote %s: %v", id, err)
 		}
@@ -48,18 +48,23 @@ func TestOneLocalFolderToManyRemotesModeRules(t *testing.T) {
 	if err := st.CreateTask(ctx, SyncTask{ID: "up-c-sub", RemoteID: "rem-c", LocalPath: folder + "/2026", RemotePath: "/C", Mode: "upload_only", Enabled: true}); err != nil {
 		t.Fatalf("CreateTask nested upload_only: %v", err)
 	}
+	// A single download_only task on another remote may share the folder with upload tasks.
+	if err := st.CreateTask(ctx, SyncTask{ID: "down-d", RemoteID: "rem-d", LocalPath: folder, RemotePath: "/D", Mode: "download_only", Enabled: true}); err != nil {
+		t.Fatalf("CreateTask download_only alongside upload_only: %v", err)
+	}
 
-	// Bidirectional / download_only overlapping any task stays rejected, including nesting.
+	// Bidirectional or a second download task overlapping the folder stays rejected, including nesting.
 	for _, tc := range []struct {
 		path, mode string
 		want       LocalPathConflictKind
 	}{
 		{folder, "bidirectional", PathConflictDuplicate},
 		{folder, "download_only", PathConflictDuplicate},
+		{folder, "mirror_download", PathConflictDuplicate},
 		{folder + "/2026/Jan", "bidirectional", PathConflictSubdir},
 		{"/vol1/1000", "download_only", PathConflictParent},
 	} {
-		err := st.CreateTask(ctx, SyncTask{ID: "bad", RemoteID: "rem-c", LocalPath: tc.path, RemotePath: "/X", Mode: tc.mode})
+		err := st.CreateTask(ctx, SyncTask{ID: "bad", RemoteID: "rem-e", LocalPath: tc.path, RemotePath: "/X", Mode: tc.mode})
 		wantModeExclusive(tc.mode+" "+tc.path, err)
 		var pathErr *LocalPathConflictError
 		_ = errors.As(err, &pathErr)

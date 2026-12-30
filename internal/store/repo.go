@@ -285,14 +285,16 @@ const (
 	PathConflictDuplicate LocalPathConflictKind = "duplicate"
 	PathConflictSubdir    LocalPathConflictKind = "subdir_of_synced_parent"
 	PathConflictParent    LocalPathConflictKind = "parent_of_synced_subdir"
-	// PathConflictModeExclusive marks an overlap with a task on another remote where
-	// at least one task writes locally.
+	// PathConflictModeExclusive marks an overlap with a task on another remote whose
+	// sync modes cannot safely share the same local tree (e.g. bidirectional with any
+	// other task, or two download tasks writing to the same local tree).
 	PathConflictModeExclusive LocalPathConflictKind = "mode_exclusive"
 )
 
 const (
 	TaskModeUploadOnly     = "upload_only"
 	taskModeMirrorUpload   = "mirror_upload"
+	TaskModeDownloadOnly   = "download_only"
 	taskModeMirrorDownload = "mirror_download"
 )
 
@@ -320,7 +322,7 @@ func (e *LocalPathConflictError) Error() string {
 		case PathConflictParent:
 			relation = "包含其同步目录"
 		}
-		return fmt.Sprintf("源目录「%s」与其他连接的任务目录「%s」%s，本地目录可由不同云盘的「仅上传」或「镜像上传」任务共用", e.CandidatePath, e.ExistingPath, relation)
+		return fmt.Sprintf("源目录「%s」与其他连接的任务目录「%s」%s，不同云盘共用本地目录时仅支持最多一个「仅下载」/「镜像下载」任务搭配「仅上传」/「镜像上传」任务", e.CandidatePath, e.ExistingPath, relation)
 	case PathConflictDuplicate:
 		return fmt.Sprintf("当前网盘下源目录「%s」已存在同步任务，不能重复创建", e.ExistingPath)
 	case PathConflictSubdir:
@@ -375,12 +377,27 @@ func CheckLocalPathConflict(candidate, existing string) LocalPathConflictKind {
 	return PathConflictNone
 }
 
+func isLocalUploadMode(mode string) bool {
+	return mode == TaskModeUploadOnly || mode == taskModeMirrorUpload
+}
+
+func isLocalDownloadMode(mode string) bool {
+	return mode == TaskModeDownloadOnly || mode == taskModeMirrorDownload
+}
+
 // LocalPathOverlapAllowed reports whether two tasks on different remotes may have
-// duplicate or nested local paths when the local tree is read-only for both tasks.
+// duplicate or nested local paths. Allowed combinations are:
+//   - two upload-only / mirror-upload tasks (both read-only locally), or
+//   - one download-only / mirror-download task paired with an upload-only / mirror-upload task
+//     (at most one one-way local writer plus any number of local readers).
+// Bidirectional tasks and multiple download tasks remain exclusive.
 func LocalPathOverlapAllowed(modeA, modeB string) bool {
 	modeA, modeB = strings.TrimSpace(modeA), strings.TrimSpace(modeB)
-	return (modeA == TaskModeUploadOnly || modeA == taskModeMirrorUpload) &&
-		(modeB == TaskModeUploadOnly || modeB == taskModeMirrorUpload)
+	if isLocalUploadMode(modeA) && isLocalUploadMode(modeB) {
+		return true
+	}
+	return (isLocalUploadMode(modeA) && isLocalDownloadMode(modeB)) ||
+		(isLocalDownloadMode(modeA) && isLocalUploadMode(modeB))
 }
 
 // ClassifyTaskPathConflict applies the task overlap rules to a single existing task.

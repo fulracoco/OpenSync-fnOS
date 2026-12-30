@@ -804,7 +804,7 @@ func TestOneLocalFolderToManyCloudsAPI(t *testing.T) {
 	if err := os.MkdirAll(shared, 0o755); err != nil {
 		t.Fatal(err)
 	}
-	for _, id := range []string{"c1", "c2", "c3"} {
+	for _, id := range []string{"c1", "c2", "c3", "c4"} {
 		if err := srv.store.CreateRemote(ctx, srv.cipher, store.Remote{ID: id, Name: id, Driver: "webdav", Config: map[string]string{"url": "http://127.0.0.1:1"}}); err != nil {
 			t.Fatalf("CreateRemote %s: %v", id, err)
 		}
@@ -828,8 +828,13 @@ func TestOneLocalFolderToManyCloudsAPI(t *testing.T) {
 		_ = json.Unmarshal(rec.Body.Bytes(), &created)
 		createdIDs = append(createdIDs, created.Data.ID)
 	}
-	for _, mode := range []string{"bidirectional", "download_only"} {
-		rec := post("c3", mode)
+	// One download_only task on another remote may share the folder with upload tasks.
+	if rec := post("c3", "download_only"); rec.Code != http.StatusCreated {
+		t.Fatalf("download_only on c3 expected 201, got %d: %s", rec.Code, rec.Body.String())
+	}
+	// Bidirectional or a second download task on the shared folder is rejected.
+	for _, mode := range []string{"bidirectional", "download_only", "mirror_download"} {
+		rec := post("c4", mode)
 		if rec.Code != http.StatusConflict || !strings.Contains(rec.Body.String(), `"LOCAL_PATH_MODE_EXCLUSIVE"`) {
 			t.Fatalf("%s on shared folder expected 409 LOCAL_PATH_MODE_EXCLUSIVE, got %d: %s", mode, rec.Code, rec.Body.String())
 		}

@@ -139,7 +139,7 @@ type LocalWatcher struct {
 	rootSeqs          map[string]uint64
 	rootWatchStart    map[string]uint64
 	rootGenerations   map[string]uint64
-	suppressed        map[string]echoSuppression
+	suppressed        map[suppressKey]echoSuppression
 	lastSuppressPrune time.Time
 	nextWatchEpoch    uint64
 	quotaAlerted      bool
@@ -204,7 +204,7 @@ func NewLocalWatcher(onDirty func(taskID string), events EventSink, cfgs ...Watc
 		rootSeqs:        make(map[string]uint64),
 		rootWatchStart:  make(map[string]uint64),
 		rootGenerations: make(map[string]uint64),
-		suppressed:      make(map[string]echoSuppression),
+		suppressed:      make(map[suppressKey]echoSuppression),
 		ctx:             ctx,
 		cancel:          cancel,
 	}, nil
@@ -256,6 +256,14 @@ func (w *LocalWatcher) Close() error {
 	return err
 }
 
+// suppressKey scopes echo suppression to a single taskID (or all tasks when
+// taskID is empty) so a download task writing to a shared local folder does not
+// swallow watch events for sibling upload tasks on the same folder.
+type suppressKey struct {
+	taskID string
+	path   string
+}
+
 // echoSuppression is an active echo-suppression entry. Once the engine has
 // finished writing the path, written holds the state it left behind; events
 // are then only echoes while the path still has exactly that state.
@@ -290,10 +298,16 @@ func statLocalPathState(absPath string) localPathState {
 	return st
 }
 
-// Suppress adds absPath (and its symlink-resolved counterpart if any) to the echo
-// suppression set for ttl so self-initiated engine writes do not re-trigger syncs.
+// Suppress adds absPath (and its symlink-resolved counterpart if any) to the global
+// echo suppression set for ttl so self-initiated engine writes do not re-trigger syncs.
 // It forgets any state recorded by ConfirmSuppressed, since a new write is pending.
 func (w *LocalWatcher) Suppress(absPath string, ttl time.Duration) {
+	w.SuppressForTask("", absPath, ttl)
+}
+
+// SuppressForTask adds absPath (and its symlink-resolved counterpart if any) to
+// the echo suppression set scoped to taskID (or globally when taskID is empty).
+func (w *LocalWatcher) SuppressForTask(taskID, absPath string, ttl time.Duration) {
 	if w == nil || absPath == "" || ttl <= 0 {
 		return
 	}
@@ -301,18 +315,25 @@ func (w *LocalWatcher) Suppress(absPath string, ttl time.Duration) {
 	entry := echoSuppression{expires: time.Now().Add(ttl)}
 
 	w.mu.Lock()
-	w.suppressed[clean] = entry
+	w.suppressed[suppressKey{taskID: taskID, path: clean}] = entry
 	if alt := resolveCanonicalPath(clean); alt != "" && alt != clean {
-		w.suppressed[alt] = entry
+		w.suppressed[suppressKey{taskID: taskID, path: alt}] = entry
 	}
 	w.mu.Unlock()
 }
 
 // ConfirmSuppressed records the state the engine left absPath in after
-// finishing its write. Until the suppression expires, events on absPath are
-// still treated as echoes only while the path keeps this state, so a user edit
-// made right after a download is not swallowed.
+// finishing its write for global suppression entries.
 func (w *LocalWatcher) ConfirmSuppressed(absPath string) {
+	w.ConfirmSuppressedForTask("", absPath)
+}
+
+// ConfirmSuppressedForTask records the state the engine left absPath in after
+// finishing its write for taskID (or global entries when taskID is empty).
+// Until the suppression expires, events on absPath are still treated as echoes
+// only while the path keeps this state, so a user edit made right after a
+// download is not swallowed.
+func (w *LocalWatcher) ConfirmSuppressedForTask(taskID, absPath string) {
 	if w == nil || absPath == "" {
 		return
 	}
@@ -322,10 +343,11 @@ func (w *LocalWatcher) ConfirmSuppressed(absPath string) {
 
 	w.mu.Lock()
 	defer w.mu.Unlock()
-	for _, key := range []string{clean, alt} {
-		if key == "" {
+	for _, p := range []string{clean, alt} {
+		if p == "" {
 			continue
 		}
+		key := suppressKey{taskID: taskID, path: p}
 		if entry, ok := w.suppressed[key]; ok {
 			entry.written = &state
 			w.suppressed[key] = entry
@@ -333,23 +355,48 @@ func (w *LocalWatcher) ConfirmSuppressed(absPath string) {
 	}
 }
 
-// isEcho reports whether an event on absPath is an echo of an engine write:
-// the path is suppressed and, if the engine recorded the state it wrote, the
-// path still has that state.
+// isEcho reports whether an event on absPath is an echo of a global engine write.
 func (w *LocalWatcher) isEcho(absPath string) bool {
-	suppressed, written := w.suppression(absPath)
+	return w.isEchoForTask("", absPath)
+}
+
+// isEchoForTask reports whether an event on absPath is an echo for taskID:
+// either a global suppression or a taskID-scoped suppression matches, and if
+// the engine recorded the state it wrote, the path still has that state.
+func (w *LocalWatcher) isEchoForTask(taskID, absPath string) bool {
+	suppressed, written := w.suppressionForTask(taskID, absPath)
 	if !suppressed {
 		return false
 	}
 	return written == nil || statLocalPathState(filepath.Clean(absPath)) == *written
 }
 
-func (w *LocalWatcher) suppression(absPath string) (bool, *localPathState) {
+func (w *LocalWatcher) suppressionForTask(taskID, absPath string) (bool, *localPathState) {
 	if w == nil || absPath == "" {
 		return false, nil
 	}
 	clean := filepath.Clean(absPath)
 	now := time.Now()
+
+	lookupLocked := func(p string) (bool, *localPathState) {
+		if taskID != "" {
+			key := suppressKey{taskID: taskID, path: p}
+			if entry, ok := w.suppressed[key]; ok {
+				if now.Before(entry.expires) {
+					return true, entry.written
+				}
+				delete(w.suppressed, key)
+			}
+		}
+		globalKey := suppressKey{path: p}
+		if entry, ok := w.suppressed[globalKey]; ok {
+			if now.Before(entry.expires) {
+				return true, entry.written
+			}
+			delete(w.suppressed, globalKey)
+		}
+		return false, nil
+	}
 
 	w.mu.Lock()
 	if len(w.suppressed) == 0 {
@@ -365,12 +412,9 @@ func (w *LocalWatcher) suppression(absPath string) (bool, *localPathState) {
 			}
 		}
 	}
-	if entry, ok := w.suppressed[clean]; ok {
-		if now.Before(entry.expires) {
-			w.mu.Unlock()
-			return true, entry.written
-		}
-		delete(w.suppressed, clean)
+	if ok, written := lookupLocked(clean); ok {
+		w.mu.Unlock()
+		return true, written
 	}
 	hasMore := len(w.suppressed) > 0
 	w.mu.Unlock()
@@ -385,13 +429,7 @@ func (w *LocalWatcher) suppression(absPath string) (bool, *localPathState) {
 
 	w.mu.Lock()
 	defer w.mu.Unlock()
-	if entry, ok := w.suppressed[alt]; ok {
-		if now.Before(entry.expires) {
-			return true, entry.written
-		}
-		delete(w.suppressed, alt)
-	}
-	return false, nil
+	return lookupLocked(alt)
 }
 
 // WatchStats returns the current number of watched directories and the detected
@@ -1035,8 +1073,6 @@ func (w *LocalWatcher) handleEvent(ev fsnotify.Event) {
 		return
 	}
 
-	suppressed := w.isEcho(cleanPath)
-
 	for _, m := range matches {
 		if m.relPath != "" {
 			if isReservedRemotePath(m.relPath) {
@@ -1053,7 +1089,7 @@ func (w *LocalWatcher) handleEvent(ev fsnotify.Event) {
 			_ = w.watchSubtree(m.taskID, cleanPath)
 		}
 
-		if suppressed {
+		if w.isEchoForTask(m.taskID, cleanPath) {
 			continue
 		}
 		// Ignore bare Chmod metadata touches on directories.

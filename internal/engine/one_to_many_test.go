@@ -199,3 +199,61 @@ func TestLocalHashCacheSingleFlight(t *testing.T) {
 		t.Fatalf("cache size = %d, want bound 2", n)
 	}
 }
+
+func TestWatcherEchoSuppressionIsolatedPerTask(t *testing.T) {
+	dir := t.TempDir()
+	dirtyCh := make(chan string, 16)
+	w, err := NewLocalWatcher(func(taskID string) {
+		dirtyCh <- taskID
+	}, nil, WatcherConfig{
+		DebounceWindow:  40 * time.Millisecond,
+		StabilityWindow: 15 * time.Millisecond,
+	})
+	if err != nil {
+		t.Fatalf("NewLocalWatcher: %v", err)
+	}
+	w.Start(context.Background())
+	defer w.Close()
+
+	if err := w.AddTask("task-download", dir, nil); err != nil {
+		t.Fatalf("AddTask download: %v", err)
+	}
+	if err := w.AddTask("task-upload", dir, nil); err != nil {
+		t.Fatalf("AddTask upload: %v", err)
+	}
+
+	target := filepath.Join(dir, "backup.tar.gz")
+	// Simulate task-download writing a downloaded file and suppressing its own echo.
+	w.SuppressForTask("task-download", target, 5*time.Second)
+	if err := os.WriteFile(target, []byte("from-remote-nas"), 0o644); err != nil {
+		t.Fatalf("WriteFile: %v", err)
+	}
+	w.ConfirmSuppressedForTask("task-download", target)
+
+	gotUpload := false
+	gotDownload := false
+	deadline := time.After(2 * time.Second)
+	for !gotUpload {
+		select {
+		case id := <-dirtyCh:
+			if id == "task-upload" {
+				gotUpload = true
+			} else if id == "task-download" {
+				gotDownload = true
+			}
+		case <-deadline:
+			t.Fatalf("timed out waiting for task-upload watch notification (gotDownload=%v)", gotDownload)
+		}
+	}
+	// Give any stray event a brief moment to arrive; task-download must stay suppressed.
+	select {
+	case id := <-dirtyCh:
+		if id == "task-download" {
+			t.Fatal("task-download should have its own write suppressed")
+		}
+	case <-time.After(150 * time.Millisecond):
+	}
+	if gotDownload {
+		t.Fatal("task-download received echo notification for its own write")
+	}
+}

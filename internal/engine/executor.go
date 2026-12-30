@@ -1170,7 +1170,7 @@ func (s *execState) moveRemoteSnapEntry(src, dst string, isDir bool, srcActual, 
 
 func (s *execState) suppress(absPath string) {
 	if s.exec.watcher != nil && absPath != "" {
-		s.exec.watcher.Suppress(absPath, s.exec.effectiveEchoSuppressTTL())
+		s.exec.watcher.SuppressForTask(s.task.ID, absPath, s.exec.effectiveEchoSuppressTTL())
 	}
 }
 
@@ -1181,7 +1181,7 @@ func (s *execState) confirmSuppressed(absPaths ...string) {
 		return
 	}
 	for _, absPath := range absPaths {
-		s.exec.watcher.ConfirmSuppressed(absPath)
+		s.exec.watcher.ConfirmSuppressedForTask(s.task.ID, absPath)
 	}
 }
 
