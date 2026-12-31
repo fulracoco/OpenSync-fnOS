@@ -293,7 +293,11 @@ func computeUploadHashes(ctx context.Context, ra io.ReaderAt, size, sliceSize in
 	}, nil
 }
 
-const uploadURLBatchSize = 100
+// uploadURLBatchSize caps the number of parts requested per getMultiUploadUrls call.
+// The API sends AES-ECB+hex encoded params in the GET query string (~60 bytes per part);
+// keeping batches to 20 parts keeps the HTTP/2 :path header well below 2 KiB and avoids
+// upstream gateway HTTP/2 header-field limits (4 KiB -> GOAWAY ENHANCE_YOUR_CALM).
+const uploadURLBatchSize = 20
 
 func (c *Client) uploadParts(
 	ctx context.Context,
@@ -320,67 +324,80 @@ func (c *Client) uploadParts(
 	uploadCtx, cancel := context.WithCancel(ctx)
 	defer cancel()
 
-	// Pre-fetch upload URLs in batches of up to 100 parts to reduce API round trips.
-	urlMap := make(map[int]uploadURLInfo, len(parts))
+	// Fetch and upload in batches of up to uploadURLBatchSize parts so each
+	// getMultiUploadUrls query string stays short and pre-signed URLs stay fresh
+	// on large uploads.
 	for start := 0; start < len(parts); start += uploadURLBatchSize {
 		end := start + uploadURLBatchSize
 		if end > len(parts) {
 			end = len(parts)
 		}
-		batchInfos := make([]string, 0, end-start)
-		for _, p := range parts[start:end] {
+		batch := parts[start:end]
+
+		batchInfos := make([]string, 0, len(batch))
+		for _, p := range batch {
 			batchInfos = append(batchInfos, p.PartInfo)
 		}
 		urls, err := c.getMultiUploadURLsWithRetry(uploadCtx, isFamily, uploadFileID, batchInfos)
 		if err != nil {
 			return err
 		}
+		urlMap := make(map[int]uploadURLInfo, len(urls))
 		for _, u := range urls {
 			urlMap[u.PartNumber] = u
 		}
+
+		batchWorkers := workers
+		if batchWorkers > len(batch) {
+			batchWorkers = len(batch)
+		}
+
+		partCh := make(chan partHashInfo, len(batch))
+		for _, p := range batch {
+			partCh <- p
+		}
+		close(partCh)
+
+		var (
+			wg       sync.WaitGroup
+			errOnce  sync.Once
+			firstErr error
+		)
+
+		for w := 0; w < batchWorkers; w++ {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				for part := range partCh {
+					if uploadCtx.Err() != nil {
+						return
+					}
+					initialURL, ok := urlMap[part.PartNumber]
+					if !ok {
+						errOnce.Do(func() {
+							firstErr = fmt.Errorf("cloud189: getMultiUploadUrls missing URL for part %d", part.PartNumber)
+							cancel()
+						})
+						return
+					}
+					if err := c.uploadSinglePartWithRetry(uploadCtx, isFamily, uploadFileID, ra, part, initialURL, throttleBytes, prog); err != nil {
+						errOnce.Do(func() {
+							firstErr = err
+							cancel()
+						})
+						return
+					}
+				}
+			}()
+		}
+
+		wg.Wait()
+		if firstErr != nil {
+			return firstErr
+		}
 	}
 
-	partCh := make(chan partHashInfo, len(parts))
-	for _, p := range parts {
-		partCh <- p
-	}
-	close(partCh)
-
-	var (
-		wg       sync.WaitGroup
-		errOnce  sync.Once
-		firstErr error
-	)
-
-	for w := 0; w < workers; w++ {
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
-			for part := range partCh {
-				if uploadCtx.Err() != nil {
-					return
-				}
-				initialURL, ok := urlMap[part.PartNumber]
-				if !ok {
-					errOnce.Do(func() {
-						firstErr = fmt.Errorf("cloud189: getMultiUploadUrls missing URL for part %d", part.PartNumber)
-						cancel()
-					})
-					return
-				}
-				if err := c.uploadSinglePartWithRetry(uploadCtx, isFamily, uploadFileID, ra, part, initialURL, throttleBytes, prog); err != nil {
-					errOnce.Do(func() {
-						firstErr = err
-						cancel()
-					})
-					return
-				}
-			}
-		}()
-	}
-
-	wg.Wait()
-	return firstErr
+	return nil
 }
 
 func (c *Client) getMultiUploadURLsWithRetry(ctx context.Context, isFamily bool, uploadFileID string, partInfos []string) ([]uploadURLInfo, error) {

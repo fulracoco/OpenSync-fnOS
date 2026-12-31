@@ -2333,6 +2333,7 @@ func TestReadResponseBodySizeLimit(t *testing.T) {
 
 func TestUploadPartsBatchingSlotAndMonotonicProgress(t *testing.T) {
 	var urlBatchSizes []int
+	var maxRequestURILen int
 	var mu sync.Mutex
 	var putAttempts atomic.Int32
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -2347,6 +2348,9 @@ func TestUploadPartsBatchingSlotAndMonotonicProgress(t *testing.T) {
 			pis := strings.Split(kv["partInfo"], ",")
 			mu.Lock()
 			urlBatchSizes = append(urlBatchSizes, len(pis))
+			if uriLen := len(r.URL.RequestURI()); uriLen > maxRequestURILen {
+				maxRequestURILen = uriLen
+			}
 			mu.Unlock()
 			urlsMap := make(map[string]any, len(pis))
 			for _, pi := range pis {
@@ -2394,7 +2398,7 @@ func TestUploadPartsBatchingSlotAndMonotonicProgress(t *testing.T) {
 			PartNumber: i + 1,
 			Offset:     int64(i * 4),
 			Length:     4,
-			PartInfo:   fmt.Sprintf("%d-AAAA", i+1),
+			PartInfo:   fmt.Sprintf("%d-1B2M2Y8AsgTpgAmY7PhCfg==", i+1),
 		}
 	}
 
@@ -2416,8 +2420,17 @@ func TestUploadPartsBatchingSlotAndMonotonicProgress(t *testing.T) {
 
 	mu.Lock()
 	defer mu.Unlock()
-	if len(urlBatchSizes) < 3 || urlBatchSizes[0] != 100 || urlBatchSizes[1] != 5 {
-		t.Fatalf("unexpected getMultiUploadUrls batch sizes: %v", urlBatchSizes)
+	wantBatches := []int{20, 1, 20, 20, 20, 20, 5}
+	if len(urlBatchSizes) != len(wantBatches) {
+		t.Fatalf("unexpected getMultiUploadUrls batch sizes: got %v, want %v", urlBatchSizes, wantBatches)
+	}
+	for i, want := range wantBatches {
+		if urlBatchSizes[i] != want {
+			t.Fatalf("unexpected getMultiUploadUrls batch sizes: got %v, want %v", urlBatchSizes, wantBatches)
+		}
+	}
+	if maxRequestURILen >= 2048 {
+		t.Fatalf("getMultiUploadUrls RequestURI too long: %d bytes (must stay well below 4 KiB HTTP/2 header limit)", maxRequestURILen)
 	}
 	for _, d := range deltas {
 		if d <= 0 {
