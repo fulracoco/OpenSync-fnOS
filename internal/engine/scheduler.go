@@ -2690,8 +2690,6 @@ func (s *Scheduler) executeTaskRun(
 	switch {
 	case forceFullScan:
 		localFullReason = fullScanReason
-	case triggerType == TriggerManual && !mirror:
-		localFullReason = "手动同步执行完整本地扫描"
 	case triggerType == TriggerResume:
 		localFullReason = "任务恢复后需要检查暂停期间的本地变更"
 	case resumeLocalMutated:
@@ -2735,12 +2733,12 @@ func (s *Scheduler) executeTaskRun(
 	}
 	hasCachedRemote := !needsLogicalSizes && (len(existingRemote) > 0 || hasCompletedFull)
 	recoverSwaps := !spec.Mode.IsDownload() && retry == nil && !checkingCircuit
-	// Periodic non-delta upload_only polls (when local watch is disabled or incomplete)
-	// scan local first and refresh only the locally changed parent directories on remote
-	// instead of performing a full remote BFS on every poll interval.
+	// Periodic and manual non-delta upload_only runs scan local first and refresh
+	// only the locally changed parent directories on remote instead of performing
+	// a full remote BFS when cached trees are available.
 	deferUploadOnlyRemoteScan := !forceFullScan && !caps.SupportsDelta &&
 		spec.Mode == ModeUploadOnly && hasCachedRemote &&
-		triggerType == TriggerSchedule && hasLocalTreeLoad
+		(triggerType == TriggerSchedule || triggerType == TriggerManual) && hasLocalTreeLoad
 
 	// Scan local and remote trees concurrently. Cancel the peer scan as soon as
 	// either side fails so a fast local error (e.g. permission denied) does not
