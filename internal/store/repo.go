@@ -663,12 +663,46 @@ func IsRemoteSecretKey(key string) bool {
 
 const appSettingsKey = "global"
 
+func cloneAppSettings(in config.AppSettings) config.AppSettings {
+	out := in
+	if len(in.CategoryExtensions) > 0 {
+		m := make(map[string][]string, len(in.CategoryExtensions))
+		for k, v := range in.CategoryExtensions {
+			if v != nil {
+				cp := make([]string, len(v))
+				copy(cp, v)
+				m[k] = cp
+			}
+		}
+		out.CategoryExtensions = m
+	}
+	return out
+}
+
+func (s *Store) invalidateSettingsCache() {
+	s.settingsMu.Lock()
+	s.settingsCached = false
+	s.settingsMu.Unlock()
+}
+
 // GetSettings loads global settings or returns defaults.
 func (s *Store) GetSettings(ctx context.Context) (config.AppSettings, error) {
+	s.settingsMu.RLock()
+	if s.settingsCached {
+		cached := cloneAppSettings(s.settingsCache)
+		s.settingsMu.RUnlock()
+		return cached, nil
+	}
+	s.settingsMu.RUnlock()
+
 	settings := config.DefaultAppSettings()
 	var raw string
 	err := s.readDB.QueryRowContext(ctx, "SELECT value_json FROM app_settings WHERE key = ?;", appSettingsKey).Scan(&raw)
 	if errors.Is(err, sql.ErrNoRows) {
+		s.settingsMu.Lock()
+		s.settingsCache = cloneAppSettings(settings)
+		s.settingsCached = true
+		s.settingsMu.Unlock()
 		return settings, nil
 	}
 	if err != nil {
@@ -702,12 +736,21 @@ func (s *Store) GetSettings(ctx context.Context) (config.AppSettings, error) {
 	settings.HashlessAuditSamplePercent = config.NormalizeHashlessAuditSamplePercent(settings.HashlessAuditSamplePercent)
 	settings.NormalizeWatchThresholds()
 	settings.CategoryExtensions = filecategory.SanitizeCustomExtensions(settings.CategoryExtensions)
+
+	s.settingsMu.Lock()
+	s.settingsCache = cloneAppSettings(settings)
+	s.settingsCached = true
+	s.settingsMu.Unlock()
 	return settings, nil
 }
 
 // SaveSettings persists global settings.
 func (s *Store) SaveSettings(ctx context.Context, settings config.AppSettings) error {
-	return saveSettings(ctx, s.writeDB, settings)
+	if err := saveSettings(ctx, s.writeDB, settings); err != nil {
+		return err
+	}
+	s.invalidateSettingsCache()
+	return nil
 }
 
 // SaveSettingsAndResetTasks persists global settings and, in the same
@@ -725,7 +768,11 @@ func (s *Store) SaveSettingsAndResetTasks(ctx context.Context, settings config.A
 	if err := saveSettingsAndResetTasksTx(ctx, tx, settings, taskIDs); err != nil {
 		return err
 	}
-	return tx.Commit()
+	if err := tx.Commit(); err != nil {
+		return err
+	}
+	s.invalidateSettingsCache()
+	return nil
 }
 
 func saveSettings(ctx context.Context, db sqlExecer, settings config.AppSettings) error {
@@ -1286,7 +1333,28 @@ func (s *Store) ReorderTasks(ctx context.Context, remoteID string, taskIDs []str
 }
 
 // DeleteTask deletes a sync task (cascading its trees, runs, actions, and conflicts).
+// Large child tables are chunk-deleted first so deleting a 100k-file task does not
+// hold the sole SQLite write lock for seconds.
 func (s *Store) DeleteTask(ctx context.Context, id string) error {
+	var exists int
+	if err := s.readDB.QueryRowContext(ctx, "SELECT EXISTS(SELECT 1 FROM sync_tasks WHERE id = ?);", id).Scan(&exists); err != nil {
+		return err
+	}
+	if exists == 0 {
+		return ErrNotFound
+	}
+	for _, table := range []string{"tree_local", "tree_remote", "tree_baseline", "audit_items"} {
+		if _, err := s.execChunkedDelete(ctx, "delete task "+table, `
+			DELETE FROM `+table+`
+			WHERE rowid IN (SELECT rowid FROM `+table+` WHERE task_id = ? LIMIT ?);
+		`, id, cleanupChunkSize); err != nil {
+			return err
+		}
+	}
+	s.treeCountHints.Delete("base:" + id)
+	s.treeCountHints.Delete("local:" + id)
+	s.treeCountHints.Delete("remote:" + id)
+
 	res, err := s.writeDB.ExecContext(ctx, "DELETE FROM sync_tasks WHERE id = ?;", id)
 	if err != nil {
 		return err

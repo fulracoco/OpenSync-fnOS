@@ -158,6 +158,13 @@ func (s *Server) flushNotificationDeliveries(ctx context.Context) error {
 	if err := s.ensureNotificationV2(ctx); err != nil {
 		return err
 	}
+	jobs, err := s.store.DueNotificationDeliveries(ctx, time.Now().Unix())
+	if err != nil {
+		return err
+	}
+	if len(jobs) == 0 {
+		return nil
+	}
 	settings, err := s.store.GetNotificationGlobalSettings(ctx)
 	if err != nil {
 		return err
@@ -169,13 +176,6 @@ func (s *Server) flushNotificationDeliveries(ctx context.Context) error {
 	channelByID := make(map[string]store.NotificationChannelRecord, len(channels))
 	for _, ch := range channels {
 		channelByID[ch.ID] = ch
-	}
-	jobs, err := s.store.DueNotificationDeliveries(ctx, time.Now().Unix())
-	if err != nil {
-		return err
-	}
-	if len(jobs) == 0 {
-		return nil
 	}
 
 	// Group jobs by channel so deliveries to the same channel run strictly sequentially

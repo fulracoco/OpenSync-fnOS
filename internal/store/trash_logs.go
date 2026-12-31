@@ -4,9 +4,16 @@ import "context"
 
 // ListTrashLogs keeps the latest successful deletion record per trash path.
 func (s *Store) ListTrashLogs(ctx context.Context, taskID string) (map[string]TransferLog, error) {
-	rows, err := s.readDB.QueryContext(ctx, `SELECT rel_path, target_path, created_at FROM transfer_logs
-		WHERE task_id = ? AND action_type = 'trash_local' AND status = 'ok'
-		ORDER BY created_at DESC, id DESC`, taskID)
+	rows, err := s.readDB.QueryContext(ctx, `
+		SELECT rel_path, target_path, created_at
+		FROM (
+			SELECT rel_path, target_path, created_at,
+			       ROW_NUMBER() OVER (PARTITION BY target_path ORDER BY created_at DESC, id DESC) AS rn
+			FROM transfer_logs
+			WHERE task_id = ? AND action_type = 'trash_local' AND status = 'ok'
+		)
+		WHERE rn = 1;
+	`, taskID)
 	if err != nil {
 		return nil, err
 	}
@@ -17,9 +24,7 @@ func (s *Store) ListTrashLogs(ctx context.Context, taskID string) (map[string]Tr
 		if err := rows.Scan(&row.RelPath, &row.TargetPath, &row.CreatedAt); err != nil {
 			return nil, err
 		}
-		if _, exists := logs[row.TargetPath]; !exists {
-			logs[row.TargetPath] = row
-		}
+		logs[row.TargetPath] = row
 	}
 	return logs, rows.Err()
 }

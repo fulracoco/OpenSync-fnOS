@@ -93,14 +93,15 @@ type WatcherConfig struct {
 }
 
 type watchedTask struct {
-	taskID          string
-	rootDir         string
-	evalRoot        string
-	rootInfo        os.FileInfo
-	ignore          *IgnoreMatcher
-	dirs            map[string]struct{}
-	timer           *time.Timer
-	dirtyPaths      map[string]struct{}
+	taskID           string
+	rootDir          string
+	evalRoot         string
+	rootInfo         os.FileInfo
+	ignore           *IgnoreMatcher
+	dirs             map[string]struct{}
+	timer            *time.Timer
+	debounceDeadline time.Time
+	dirtyPaths       map[string]struct{}
 	dirtyRelPaths   map[string]bool // value: the event was for a directory
 	dirtyDirs       map[string]bool // value: walk the directory recursively
 	dirtyMerged     int             // changed paths folded into dirtyDirs
@@ -119,6 +120,11 @@ type fileStatSnap struct {
 	mtimeNs int64
 }
 
+type subtreeWatchReq struct {
+	taskID    string
+	cleanPath string
+}
+
 // LocalWatcher wraps fsnotify to watch enabled sync task trees recursively with
 // inotify quota protection, echo suppression, debouncing, and write-stability verification.
 type LocalWatcher struct {
@@ -131,6 +137,7 @@ type LocalWatcher struct {
 	maxWatchRatio   float64
 	maxUserWatches  int
 
+	subtreeWatchCh    chan subtreeWatchReq
 	dirOpMu           sync.Mutex // serializes fsw.Add / fsw.Remove against dirRefCount updates; acquire before mu
 	mu                sync.Mutex
 	thresholds        WatchThresholds
@@ -199,6 +206,7 @@ func NewLocalWatcher(onDirty func(taskID string), events EventSink, cfgs ...Watc
 		stabilityWindow: stability,
 		maxWatchRatio:   ratio,
 		maxUserWatches:  maxWatches,
+		subtreeWatchCh:  make(chan subtreeWatchReq, 512),
 		tasks:           make(map[string]*watchedTask),
 		dirRefCount:     make(map[string]int),
 		rootSeqs:        make(map[string]uint64),
@@ -225,10 +233,23 @@ func (w *LocalWatcher) Start(ctx context.Context) {
 			prevCancel()
 		}
 	}
-	w.wg.Add(1)
+	w.wg.Add(2)
 	w.mu.Unlock()
 
 	go w.eventLoop()
+	go w.subtreeWatchLoop()
+}
+
+func (w *LocalWatcher) subtreeWatchLoop() {
+	defer w.wg.Done()
+	for {
+		select {
+		case <-w.ctx.Done():
+			return
+		case req := <-w.subtreeWatchCh:
+			_ = w.watchSubtree(req.taskID, req.cleanPath)
+		}
+	}
 }
 
 // Close stops all timers, closes fsnotify, and waits for all background probes to finish.
@@ -305,6 +326,48 @@ func (w *LocalWatcher) Suppress(absPath string, ttl time.Duration) {
 	w.SuppressForTask("", absPath, ttl)
 }
 
+// altCanonicalPathLocked computes the symlink-resolved counterpart of clean using
+// already-cached task rootDir/evalRoot mappings (zero syscalls). Returns ("", false)
+// if no watched task matches clean and a fallback EvalSymlinks may be needed.
+func (w *LocalWatcher) altCanonicalPathLocked(taskID, clean string) (string, bool) {
+	subst := func(wt *watchedTask) (string, bool) {
+		if wt == nil {
+			return "", false
+		}
+		if wt.evalRoot == "" || wt.evalRoot == wt.rootDir {
+			if clean == wt.rootDir || strings.HasPrefix(clean, wt.rootDir+string(filepath.Separator)) {
+				return "", true
+			}
+			return "", false
+		}
+		if clean == wt.rootDir {
+			return wt.evalRoot, true
+		}
+		if strings.HasPrefix(clean, wt.rootDir+string(filepath.Separator)) {
+			return wt.evalRoot + clean[len(wt.rootDir):], true
+		}
+		if clean == wt.evalRoot {
+			return wt.rootDir, true
+		}
+		if strings.HasPrefix(clean, wt.evalRoot+string(filepath.Separator)) {
+			return wt.rootDir + clean[len(wt.evalRoot):], true
+		}
+		return "", false
+	}
+	if taskID != "" {
+		if wt, ok := w.tasks[taskID]; ok {
+			return subst(wt)
+		}
+		return "", false
+	}
+	for _, wt := range w.tasks {
+		if alt, matched := subst(wt); matched {
+			return alt, true
+		}
+	}
+	return "", false
+}
+
 // SuppressForTask adds absPath (and its symlink-resolved counterpart if any) to
 // the echo suppression set scoped to taskID (or globally when taskID is empty).
 func (w *LocalWatcher) SuppressForTask(taskID, absPath string, ttl time.Duration) {
@@ -316,10 +379,21 @@ func (w *LocalWatcher) SuppressForTask(taskID, absPath string, ttl time.Duration
 
 	w.mu.Lock()
 	w.suppressed[suppressKey{taskID: taskID, path: clean}] = entry
-	if alt := resolveCanonicalPath(clean); alt != "" && alt != clean {
-		w.suppressed[suppressKey{taskID: taskID, path: alt}] = entry
+	alt, matched := w.altCanonicalPathLocked(taskID, clean)
+	if matched {
+		if alt != "" && alt != clean {
+			w.suppressed[suppressKey{taskID: taskID, path: alt}] = entry
+		}
+		w.mu.Unlock()
+		return
 	}
 	w.mu.Unlock()
+
+	if alt := resolveCanonicalPath(clean); alt != "" && alt != clean {
+		w.mu.Lock()
+		w.suppressed[suppressKey{taskID: taskID, path: alt}] = entry
+		w.mu.Unlock()
+	}
 }
 
 // ConfirmSuppressed records the state the engine left absPath in after
@@ -421,11 +495,21 @@ func (w *LocalWatcher) suppressionForTask(taskID, absPath string) (bool, *localP
 		return true, written
 	}
 	hasMore := len(w.suppressed) > 0
-	w.mu.Unlock()
-
 	if !hasMore {
+		w.mu.Unlock()
 		return false, nil
 	}
+	if alt, matched := w.altCanonicalPathLocked(taskID, clean); matched {
+		if alt != "" && alt != clean {
+			ok, written := lookupLocked(alt)
+			w.mu.Unlock()
+			return ok, written
+		}
+		w.mu.Unlock()
+		return false, nil
+	}
+	w.mu.Unlock()
+
 	alt := resolveCanonicalPath(clean)
 	if alt == "" || alt == clean {
 		return false, nil
@@ -1089,8 +1173,13 @@ func (w *LocalWatcher) handleEvent(ev fsnotify.Event) {
 
 		// Always watch newly created subdirectories even if suppressed for dirty trigger,
 		// so subsequent user writes inside engine-created folders are observed.
+		// Offload to subtreeWatchLoop so WalkDir + fsw.Add never blocks eventLoop.
 		if isDir && (ev.Has(fsnotify.Create) || lostWatch) {
-			_ = w.watchSubtree(m.taskID, cleanPath)
+			select {
+			case w.subtreeWatchCh <- subtreeWatchReq{taskID: m.taskID, cleanPath: cleanPath}:
+			default:
+				w.markTaskWatchIncomplete(m.taskID)
+			}
 		}
 
 		if w.isEchoForTask(m.taskID, cleanPath) {
@@ -1259,13 +1348,37 @@ func (w *LocalWatcher) markTaskDirty(taskID, absPath, relPath string, trackForSt
 func (w *LocalWatcher) scheduleDebounceLocked(taskID string, wt *watchedTask) {
 	wt.gen++
 	wt.retryCount = 0
-	gen := wt.gen
+	wt.debounceDeadline = time.Now().Add(w.debounceWindow)
 	if wt.timer != nil {
-		wt.timer.Stop()
+		wt.timer.Reset(w.debounceWindow)
+		return
 	}
 	wt.timer = time.AfterFunc(w.debounceWindow, func() {
-		w.onDebounceFired(taskID, gen)
+		w.onDebounceTimerCallback(taskID, wt)
 	})
+}
+
+func (w *LocalWatcher) onDebounceTimerCallback(taskID string, wt *watchedTask) {
+	w.mu.Lock()
+	if w.closed || w.ctx.Err() != nil {
+		w.mu.Unlock()
+		return
+	}
+	cur, ok := w.tasks[taskID]
+	if !ok || cur != wt {
+		w.mu.Unlock()
+		return
+	}
+	if remaining := time.Until(wt.debounceDeadline); remaining > 0 {
+		if wt.timer != nil {
+			wt.timer.Reset(remaining)
+		}
+		w.mu.Unlock()
+		return
+	}
+	gen := wt.gen
+	w.mu.Unlock()
+	w.onDebounceFired(taskID, gen)
 }
 
 func (w *LocalWatcher) markDirty(taskID, absPath, relPath string, isDir, trackForStability bool) {

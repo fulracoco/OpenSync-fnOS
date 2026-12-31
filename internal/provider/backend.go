@@ -796,8 +796,13 @@ func NewHTTPClientWithOptions(opts HTTPClientOptions) (*http.Client, error) {
 			TLSHandshakeTimeout:   10 * time.Second,
 			ExpectContinueTimeout: 1 * time.Second,
 			IdleConnTimeout:       90 * time.Second,
-			MaxIdleConns:          100,
 		}
+	}
+	if transport.MaxIdleConns < 128 {
+		transport.MaxIdleConns = 128
+	}
+	if transport.MaxIdleConnsPerHost < 32 {
+		transport.MaxIdleConnsPerHost = 32
 	}
 
 	if iface != "" {

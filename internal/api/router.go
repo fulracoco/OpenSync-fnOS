@@ -14,6 +14,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/oklog/ulid/v2"
@@ -57,9 +58,12 @@ type Server struct {
 	oauthSessions    *oauthSessionStore
 	updateChecker    *UpdateChecker
 	updateHTTP       *http.Client
-	settingsMu       sync.Mutex
-	notificationMu   sync.Mutex
-	autoBackupMu     sync.Mutex
+	settingsMu           sync.Mutex
+	notificationMu       sync.Mutex
+	notificationV2Ready  atomic.Bool
+	dailySummaryMu       sync.Mutex
+	lastDailySummaryDate string
+	autoBackupMu         sync.Mutex
 	backupCryptoMu   sync.Mutex
 	notificationWake  chan struct{}
 	autoBackupWake    chan struct{}
@@ -335,7 +339,7 @@ func (s *Server) Handler() http.Handler {
 	// Embedded React + Semi Design SPA
 	protected.Handle("/", webui.Handler())
 
-	root.Handle("/", AdminOnlyMiddleware(s.devMode)(protected))
+	root.Handle("/", AdminOnlyMiddleware(s.devMode)(GzipAPIMiddleware(protected)))
 
 	return StripGatewayPrefix(s.gatewayPrefix)(root)
 }

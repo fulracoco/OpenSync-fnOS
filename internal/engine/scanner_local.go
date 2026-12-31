@@ -15,6 +15,7 @@ import (
 	"os"
 	"path"
 	"path/filepath"
+	"runtime"
 	"sort"
 	"strings"
 	"sync"
@@ -627,10 +628,14 @@ func materializeLocalSnapshot(
 	}
 	sort.Strings(candidates)
 
+	// Hash candidates in parallel with a bounded worker pool when there are >= 4 files.
+	type hashJob struct {
+		rel   string
+		entry LocalEntry
+		algo  provider.HashAlgo
+	}
+	jobs := make([]hashJob, 0, len(candidates))
 	for _, rel := range candidates {
-		if err := ctx.Err(); err != nil {
-			return nil, report, err
-		}
 		entry, ok := entries[rel]
 		if !ok {
 			continue
@@ -640,33 +645,103 @@ func materializeLocalSnapshot(
 		if algo == provider.HashNone {
 			continue
 		}
-		sum, matches, err := computeVerifiedFileHashWithMeta(
-			ctx, root, filepath.FromSlash(entry.ActualPath()), algo, entry.Size, entry.ModTimeNs, entry.Dev, entry.Ino, entry.ChangeTimeNs,
-		)
-		if err != nil {
-			if os.IsNotExist(err) {
-				delete(entries, rel)
-				continue
+		jobs = append(jobs, hashJob{rel: rel, entry: entry, algo: algo})
+	}
+
+	type hashRes struct {
+		rel     string
+		entry   LocalEntry
+		algo    provider.HashAlgo
+		sum     string
+		matches bool
+		err     error
+	}
+
+	applyHashRes := func(r hashRes) error {
+		if r.err != nil {
+			if os.IsNotExist(r.err) {
+				delete(entries, r.rel)
+				return nil
 			}
-			if isPermissionError(err) {
-				report.recordPermissionDenied(entry.ActualPath(), rel, false)
-				preserveSkippedBaselineEntries(entries, baseline, rel, false)
-				if current, ok := entries[rel]; ok {
-					if raw := rawPathIfDiff(entry.ActualPath(), rel); raw != "" {
+			if isPermissionError(r.err) {
+				report.recordPermissionDenied(r.entry.ActualPath(), r.rel, false)
+				preserveSkippedBaselineEntries(entries, baseline, r.rel, false)
+				if current, ok := entries[r.rel]; ok {
+					if raw := rawPathIfDiff(r.entry.ActualPath(), r.rel); raw != "" {
 						current.RawRelPath = raw
 					}
-					entries[rel] = current
+					entries[r.rel] = current
 				}
-				continue
+				return nil
 			}
+			return r.err
+		}
+		if !r.matches {
+			return nil
+		}
+		e := r.entry
+		e.HashAlgo = string(r.algo)
+		e.Hash = r.sum
+		entries[r.rel] = e
+		return nil
+	}
+
+	workers := min(runtime.NumCPU(), 4)
+	if len(jobs) < 4 || workers <= 1 {
+		for _, j := range jobs {
+			if err := ctx.Err(); err != nil {
+				return nil, report, err
+			}
+			sum, matches, err := computeVerifiedFileHashWithMeta(
+				ctx, root, filepath.FromSlash(j.entry.ActualPath()), j.algo, j.entry.Size, j.entry.ModTimeNs, j.entry.Dev, j.entry.Ino, j.entry.ChangeTimeNs,
+			)
+			if err := applyHashRes(hashRes{rel: j.rel, entry: j.entry, algo: j.algo, sum: sum, matches: matches, err: err}); err != nil {
+				return nil, report, err
+			}
+		}
+	} else {
+		results := make([]hashRes, len(jobs))
+		jobCh := make(chan int, len(jobs))
+		for i := range jobs {
+			jobCh <- i
+		}
+		close(jobCh)
+
+		hashCtx, cancelHash := context.WithCancel(ctx)
+		defer cancelHash()
+		var wg sync.WaitGroup
+		for w := 0; w < workers; w++ {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				for idx := range jobCh {
+					if hashCtx.Err() != nil {
+						return
+					}
+					j := jobs[idx]
+					sum, matches, err := computeVerifiedFileHashWithMeta(
+						hashCtx, root, filepath.FromSlash(j.entry.ActualPath()), j.algo, j.entry.Size, j.entry.ModTimeNs, j.entry.Dev, j.entry.Ino, j.entry.ChangeTimeNs,
+					)
+					results[idx] = hashRes{rel: j.rel, entry: j.entry, algo: j.algo, sum: sum, matches: matches, err: err}
+					if err != nil && !os.IsNotExist(err) && !isPermissionError(err) {
+						cancelHash()
+						return
+					}
+				}
+			}()
+		}
+		wg.Wait()
+		if err := ctx.Err(); err != nil {
 			return nil, report, err
 		}
-		if !matches {
-			continue
+		for i := range results {
+			if results[i].rel == "" {
+				continue
+			}
+			if err := applyHashRes(results[i]); err != nil {
+				return nil, report, err
+			}
 		}
-		entry.HashAlgo = string(algo)
-		entry.Hash = sum
-		entries[rel] = entry
 	}
 	if snapshotID != "" {
 		for rel, entry := range entries {

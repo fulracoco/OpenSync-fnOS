@@ -1,5 +1,7 @@
-import { createContext, useCallback, useContext, useEffect, useMemo, useState } from 'react';
+import { createContext, memo, useCallback, useContext, useEffect, useMemo, useState } from 'react';
 import type { ComponentProps, ComponentPropsWithoutRef } from 'react';
+import { useShallow } from 'zustand/react/shallow';
+import { useWSStore } from '../../lib/ws';
 import {
   DndContext,
   KeyboardSensor,
@@ -205,7 +207,6 @@ export default function TaskListTab({
   allTasks = [],
   remotes = [],
   taskProgress = [],
-  scanProgress = [],
   onRefresh,
   onCreateTask,
   onEditTask,
@@ -334,57 +335,11 @@ export default function TaskListTab({
   const hashlessRemote = remote.hash_available === false;
   const driverLabel = DRIVER_META[remote.driver]?.label ?? remote.driver;
 
-  const activeTransferByTask = useMemo(() => {
-    const map = new Map<string, ActiveTransfer>();
-    for (const transfer of activeTransfers) {
-      if (!map.has(transfer.task_id)) map.set(transfer.task_id, transfer);
-    }
-    return map;
-  }, [activeTransfers]);
-
-  const scanProgressByTask = useMemo(() => {
-    const map = new Map<string, TaskScanProgress>();
-    for (const item of scanProgress) {
-      if (item.task_id) map.set(item.task_id, item);
-    }
-    return map;
-  }, [scanProgress]);
-
   const renderTaskActivity = useCallback((task: SyncTaskItem) => {
     const isRunning = ['running', 'scanning', 'diffing'].includes(task.status);
     if (!isRunning) return null;
-    const transfer = activeTransferByTask.get(task.id);
-    if (!transfer) {
-      const scanMsg = scanProgressByTask.get(task.id)?.message;
-      const label =
-        scanMsg ||
-        (task.status === 'scanning'
-          ? '正在扫描本地与云端目录…'
-          : task.status === 'diffing'
-            ? '正在比对变更…'
-            : '正在准备同步…');
-      return (
-        <Text size="small" type="tertiary">
-          {label}
-        </Text>
-      );
-    }
-    const percent = calcProgressPercent(transfer.bytes_done, transfer.bytes_total);
-    return (
-      <div style={{ display: 'flex', flexDirection: 'column', gap: 2, minWidth: 0, width: '100%' }}>
-        <Progress percent={percent} showInfo={false} size="small" />
-        <Text
-          size="small"
-          type="tertiary"
-          className="cs-mono"
-          ellipsis={{ showTooltip: true }}
-          style={{ display: 'block', maxWidth: '100%' }}
-        >
-          {transfer.rel_path}
-        </Text>
-      </div>
-    );
-  }, [activeTransferByTask, scanProgressByTask]);
+    return <TaskActivityCell taskId={task.id} status={task.status} />;
+  }, []);
 
   const renderLocalScan = (task: SyncTaskItem) =>
     task.last_local_scan ? (
@@ -1254,13 +1209,12 @@ export default function TaskListTab({
       </SideSheet>
 
       {folderTargetsPath && (
-        <LocalFolderTargetsSheet
-          visible
+        <LiveLocalFolderTargetsSheet
           localPath={folderTargetsPath}
           targets={targetsByLocalPath.get(folderTargetsPath) ?? []}
           remotes={remotes}
-          taskProgress={taskProgress}
-          activeTransfers={activeTransfers}
+          fallbackTaskProgress={taskProgress}
+          fallbackActiveTransfers={activeTransfers}
           onClose={() => setFolderTargetsPath(null)}
         />
       )}
@@ -1302,3 +1256,97 @@ export default function TaskListTab({
     </DndContext>
   );
 }
+
+const TaskActivityCell = memo(function TaskActivityCell({
+  taskId,
+  status,
+}: {
+  taskId: string;
+  status: string;
+}) {
+  const { relPath, bytesDone, bytesTotal, scanMsg } = useWSStore(
+    useShallow((s) => {
+      const tr = s.transferSnapshot.transfers.find((item) => item.task_id === taskId);
+      if (tr) {
+        return {
+          relPath: tr.rel_path,
+          bytesDone: tr.bytes_done,
+          bytesTotal: tr.bytes_total,
+          scanMsg: '',
+        };
+      }
+      const sp = s.transferSnapshot.scan_progress?.find((item) => item.task_id === taskId);
+      return {
+        relPath: '',
+        bytesDone: 0,
+        bytesTotal: 0,
+        scanMsg: sp?.message ?? '',
+      };
+    }),
+  );
+
+  if (!relPath) {
+    const label =
+      scanMsg ||
+      (status === 'scanning'
+        ? '正在扫描本地与云端目录…'
+        : status === 'diffing'
+          ? '正在比对变更…'
+          : '正在准备同步…');
+    return (
+      <Text size="small" type="tertiary">
+        {label}
+      </Text>
+    );
+  }
+  const percent = calcProgressPercent(bytesDone, bytesTotal);
+  return (
+    <div style={{ display: 'flex', flexDirection: 'column', gap: 2, minWidth: 0, width: '100%' }}>
+      <Progress percent={percent} showInfo={false} size="small" />
+      <Text
+        size="small"
+        type="tertiary"
+        className="cs-mono"
+        ellipsis={{ showTooltip: true }}
+        style={{ display: 'block', maxWidth: '100%' }}
+      >
+        {relPath}
+      </Text>
+    </div>
+  );
+});
+
+const LiveLocalFolderTargetsSheet = memo(function LiveLocalFolderTargetsSheet({
+  localPath,
+  targets,
+  remotes,
+  fallbackTaskProgress,
+  fallbackActiveTransfers,
+  onClose,
+}: {
+  localPath: string;
+  targets: SyncTaskItem[];
+  remotes: RemoteItem[];
+  fallbackTaskProgress: TaskTransferProgress[];
+  fallbackActiveTransfers: ActiveTransfer[];
+  onClose: () => void;
+}) {
+  const transferSnapshot = useWSStore((s) => s.transferSnapshot);
+  const liveTransfers =
+    transferSnapshot.transfers.length > 0 ? transferSnapshot.transfers : fallbackActiveTransfers;
+  const liveProgress =
+    (transferSnapshot.task_progress?.length ?? 0) > 0
+      ? (transferSnapshot.task_progress ?? fallbackTaskProgress)
+      : fallbackTaskProgress;
+  return (
+    <LocalFolderTargetsSheet
+      visible
+      localPath={localPath}
+      targets={targets}
+      remotes={remotes}
+      taskProgress={liveProgress}
+      activeTransfers={liveTransfers}
+      onClose={onClose}
+    />
+  );
+});

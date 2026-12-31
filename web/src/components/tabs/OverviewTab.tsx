@@ -1,4 +1,4 @@
-import { memo, useMemo, useState } from 'react';
+import { memo, useCallback, useMemo, useState } from 'react';
 import { useQuery } from '@tanstack/react-query';
 import {
   Banner,
@@ -39,6 +39,7 @@ import {
   type TransferLogItem,
 } from '../../lib/api';
 import { isTrimAclPermissionError } from '../../lib/aclDiagnosis';
+import { useWSStore } from '../../lib/ws';
 import { describeRemoteError } from '../../lib/remoteError';
 import {
   ACTION_TYPE_TEXT,
@@ -682,16 +683,22 @@ export default function OverviewTab({
   });
   const recentLogs = recentLogsPage?.items ?? [];
 
+  const wsStatus = useWSStore((s) => s.status);
   const health = useQuery({
     queryKey: ['health-report'],
     queryFn: ({ signal }) => operationsApi.getHealthReport(signal),
-    refetchInterval: 30_000,
+    staleTime: 30_000,
+    refetchInterval: wsStatus === 'connected' ? 120_000 : 30_000,
   });
   const credentialExpiry = useQuery({
     queryKey: ['credential-expiry'],
     queryFn: ({ signal }) => operationsApi.getCredentialExpiry(signal),
-    refetchInterval: 30_000,
+    staleTime: 5 * 60_000,
+    refetchInterval: wsStatus === 'connected' ? false : 60_000,
   });
+  const handleRetryHealth = useCallback(() => {
+    void health.refetch();
+  }, [health.refetch]);
   const expiry = useMemo(
     () => credentialExpiry.data?.find((item) => item.remote_id === remote.id),
     [credentialExpiry.data, remote.id],
@@ -1416,7 +1423,7 @@ export default function OverviewTab({
         cardHeaderPadding={cardHeaderPadding}
         cardBodyPadding={cardBodyPadding}
         onOpenReauth={onOpenReauth}
-        onRetryHealth={() => void health.refetch()}
+        onRetryHealth={handleRetryHealth}
       />
 
       {/* Bottom Recent Synced Files Table (Memoized so WS ticks never re-render it) */}

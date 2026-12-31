@@ -45,27 +45,7 @@ func appendLocalSnapshotEntryArgs(dst []any, key string, entry *LocalSnapshotEnt
 	)
 }
 
-// SaveLocalSnapshot atomically replaces one persisted raw scan.
-func (s *Store) SaveLocalSnapshot(ctx context.Context, meta LocalSnapshotRow, entries []LocalSnapshotEntryRow) error {
-	tx, err := s.writeDB.BeginTx(ctx, nil)
-	if err != nil {
-		return fmt.Errorf("begin save local snapshot: %w", err)
-	}
-	defer func() { _ = tx.Rollback() }()
-
-	if _, err := tx.ExecContext(ctx, `
-		INSERT INTO local_snapshots(key, created_at, entry_count, report_json)
-		VALUES(?, ?, ?, ?)
-		ON CONFLICT(key) DO UPDATE SET
-			created_at = excluded.created_at,
-			entry_count = excluded.entry_count,
-			report_json = excluded.report_json;
-	`, meta.Key, meta.CreatedAt, len(entries), meta.ReportJSON); err != nil {
-		return fmt.Errorf("upsert local snapshot %s: %w", meta.Key, err)
-	}
-	if _, err := tx.ExecContext(ctx, `DELETE FROM local_snapshot_entries WHERE snapshot_key = ?;`, meta.Key); err != nil {
-		return fmt.Errorf("clear local snapshot entries %s: %w", meta.Key, err)
-	}
+func insertLocalSnapshotEntriesTx(ctx context.Context, tx *sql.Tx, key string, entries []LocalSnapshotEntryRow) error {
 	i := 0
 	if len(entries) >= localSnapshotInsertBatchSize {
 		batchStmt, err := tx.PrepareContext(ctx, localSnapshotInsertBatchSQL)
@@ -76,7 +56,7 @@ func (s *Store) SaveLocalSnapshot(ctx context.Context, meta LocalSnapshotRow, en
 		for ; i+localSnapshotInsertBatchSize <= len(entries); i += localSnapshotInsertBatchSize {
 			args = args[:0]
 			for j := i; j < i+localSnapshotInsertBatchSize; j++ {
-				args = appendLocalSnapshotEntryArgs(args, meta.Key, &entries[j])
+				args = appendLocalSnapshotEntryArgs(args, key, &entries[j])
 			}
 			if _, err := batchStmt.ExecContext(ctx, args...); err != nil {
 				_ = batchStmt.Close()
@@ -94,7 +74,7 @@ func (s *Store) SaveLocalSnapshot(ctx context.Context, meta LocalSnapshotRow, en
 		}
 		args := make([]any, 0, 9)
 		for ; i < len(entries); i++ {
-			args = appendLocalSnapshotEntryArgs(args[:0], meta.Key, &entries[i])
+			args = appendLocalSnapshotEntryArgs(args[:0], key, &entries[i])
 			if _, err := singleStmt.ExecContext(ctx, args...); err != nil {
 				_ = singleStmt.Close()
 				return fmt.Errorf("insert local snapshot entry at %d: %w", i, err)
@@ -104,8 +84,85 @@ func (s *Store) SaveLocalSnapshot(ctx context.Context, meta LocalSnapshotRow, en
 			return err
 		}
 	}
-	if err := tx.Commit(); err != nil {
-		return fmt.Errorf("commit local snapshot %s: %w", meta.Key, err)
+	return nil
+}
+
+// SaveLocalSnapshot replaces one persisted raw scan. Large snapshots (>5,000 entries)
+// are chunked across transactions while marking created_at=0 until the final commit so
+// concurrent readers never observe partial snapshots and the write lock is not held for seconds.
+func (s *Store) SaveLocalSnapshot(ctx context.Context, meta LocalSnapshotRow, entries []LocalSnapshotEntryRow) error {
+	// Fast path for small snapshots: single atomic transaction.
+	if len(entries) <= treeWriteChunkSize {
+		tx, err := s.writeDB.BeginTx(ctx, nil)
+		if err != nil {
+			return fmt.Errorf("begin save local snapshot: %w", err)
+		}
+		defer func() { _ = tx.Rollback() }()
+
+		if _, err := tx.ExecContext(ctx, `
+			INSERT INTO local_snapshots(key, created_at, entry_count, report_json)
+			VALUES(?, ?, ?, ?)
+			ON CONFLICT(key) DO UPDATE SET
+				created_at = excluded.created_at,
+				entry_count = excluded.entry_count,
+				report_json = excluded.report_json;
+		`, meta.Key, meta.CreatedAt, len(entries), meta.ReportJSON); err != nil {
+			return fmt.Errorf("upsert local snapshot %s: %w", meta.Key, err)
+		}
+		if _, err := tx.ExecContext(ctx, `DELETE FROM local_snapshot_entries WHERE snapshot_key = ?;`, meta.Key); err != nil {
+			return fmt.Errorf("clear local snapshot entries %s: %w", meta.Key, err)
+		}
+		if err := insertLocalSnapshotEntriesTx(ctx, tx, meta.Key, entries); err != nil {
+			return err
+		}
+		if err := tx.Commit(); err != nil {
+			return fmt.Errorf("commit local snapshot %s: %w", meta.Key, err)
+		}
+		return nil
+	}
+
+	// Chunked path for large snapshots: mark metadata in-progress (created_at = 0)
+	// so LoadLocalSnapshotMeta treats it as expired until all chunks commit.
+	if _, err := s.writeDB.ExecContext(ctx, `
+		INSERT INTO local_snapshots(key, created_at, entry_count, report_json)
+		VALUES(?, 0, 0, '{}')
+		ON CONFLICT(key) DO UPDATE SET created_at = 0, entry_count = 0, report_json = '{}';
+	`, meta.Key); err != nil {
+		return fmt.Errorf("stage local snapshot %s: %w", meta.Key, err)
+	}
+	if _, err := s.execChunkedDelete(ctx, "clear local_snapshot_entries", `
+		DELETE FROM local_snapshot_entries
+		WHERE rowid IN (
+			SELECT rowid FROM local_snapshot_entries WHERE snapshot_key = ? LIMIT ?
+		);
+	`, meta.Key, cleanupChunkSize); err != nil {
+		return err
+	}
+	for start := 0; start < len(entries); start += treeWriteChunkSize {
+		end := start + treeWriteChunkSize
+		if end > len(entries) {
+			end = len(entries)
+		}
+		tx, err := s.writeDB.BeginTx(ctx, nil)
+		if err != nil {
+			return fmt.Errorf("begin save local snapshot chunk: %w", err)
+		}
+		if err := insertLocalSnapshotEntriesTx(ctx, tx, meta.Key, entries[start:end]); err != nil {
+			_ = tx.Rollback()
+			return err
+		}
+		if end == len(entries) {
+			if _, err := tx.ExecContext(ctx, `
+				UPDATE local_snapshots SET created_at = ?, entry_count = ?, report_json = ?
+				WHERE key = ?;
+			`, meta.CreatedAt, len(entries), meta.ReportJSON, meta.Key); err != nil {
+				_ = tx.Rollback()
+				return fmt.Errorf("finalize local snapshot %s: %w", meta.Key, err)
+			}
+		}
+		if err := tx.Commit(); err != nil {
+			return fmt.Errorf("commit local snapshot chunk %s: %w", meta.Key, err)
+		}
 	}
 	return nil
 }

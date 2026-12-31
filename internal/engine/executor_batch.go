@@ -228,8 +228,8 @@ func (s *execState) runRemoteDeleteBatch(batch []queuedAction) {
 			return
 		}
 		a := qa.action
-		s.setActionState(qa.id, "running", "")
 		if a.EntryType == EntryDir && s.hasFailedDescendant(a.RelPath) {
+			s.setActionState(qa.id, "running", "")
 			s.failAction(qa, started, &nonRetryableError{err: errors.New("skip rmdir remote " + a.RelPath + ": descendant action failed")})
 			continue
 		}
@@ -244,6 +244,7 @@ func (s *execState) runRemoteDeleteBatch(batch []queuedAction) {
 	}
 
 	if len(reqs) > 0 && !s.aborted() {
+		s.setBatchActionState(submit, "running", "")
 		errs := bd.BatchDeleteIfUnchanged(provider.WithFreshMetadata(s.execCtx), reqs)
 		if len(errs) != len(reqs) {
 			errs = make([]error, len(reqs))
@@ -252,23 +253,69 @@ func (s *execState) runRemoteDeleteBatch(batch []queuedAction) {
 			}
 		}
 		s.noteBatchRateLimit(errs)
+		var succeeded []queuedAction
 		for i, qa := range submit {
 			err := errs[i]
 			switch {
 			case err == nil:
-				// The remote entry is gone; only the local bookkeeping is left.
-				a := qa.action
-				var actionDone bool
-				if commitErr := s.commitWithRetry(func() error { return s.commitRemoteDelete(qa.id, &actionDone, a, started) }); commitErr != nil {
-					s.failAction(qa, started, commitErr)
-					continue
-				}
-				s.succeedAction(qa, actionDone)
+				succeeded = append(succeeded, qa)
 			case isNonRetryableError(err):
 				s.failAction(qa, started, err)
 			default:
 				fallback = append(fallback, qa)
 			}
+		}
+		if len(succeeded) > 1 && s.actionBatchStore != nil {
+			now := time.Now().Unix()
+			durMs := time.Since(started).Milliseconds()
+			items := make([]ActionBatchCommitItem, len(succeeded))
+			for i, qa := range succeeded {
+				a := qa.action
+				s.deleteRemoteSnapEntry(a.RelPath)
+				items[i] = ActionBatchCommitItem{
+					ActionID:       qa.id,
+					BaselineDelete: a.RelPath,
+					Log: TransferLogEntry{
+						TaskID:     s.task.ID,
+						RunID:      s.run.ID,
+						ActionType: string(a.Type),
+						RelPath:    a.RelPath,
+						Bytes:      a.Size,
+						DurationMs: durMs,
+						Status:     "ok",
+						CreatedAt:  now,
+					},
+				}
+			}
+			batchErr := s.commitWithRetry(func() error {
+				cctx, cancel := context.WithTimeout(s.commitCtx, baselineCommitTimeout)
+				defer cancel()
+				return s.actionBatchStore.BatchCommitActionResults(cctx, s.task.ID, items)
+			})
+			if batchErr == nil {
+				s.baseMu.Lock()
+				for _, qa := range succeeded {
+					delete(s.baseline, qa.action.RelPath)
+				}
+				s.baseMu.Unlock()
+				s.runMu.Lock()
+				s.run.DeletedCnt += len(succeeded)
+				s.runMu.Unlock()
+				for _, qa := range succeeded {
+					s.succeedAction(qa, qa.id > 0)
+				}
+				succeeded = nil
+			}
+		}
+		for _, qa := range succeeded {
+			// The remote entry is gone; only the local bookkeeping is left.
+			a := qa.action
+			var actionDone bool
+			if commitErr := s.commitWithRetry(func() error { return s.commitRemoteDelete(qa.id, &actionDone, a, started) }); commitErr != nil {
+				s.failAction(qa, started, commitErr)
+				continue
+			}
+			s.succeedAction(qa, actionDone)
 		}
 	} else if len(submit) > 0 {
 		s.deferPending(submit)
@@ -302,7 +349,6 @@ func (s *execState) runRemoteMoveBatch(batch []queuedAction, writtenTargets map[
 			return failed
 		}
 		a := qa.action
-		s.setActionState(qa.id, "running", "")
 		expected, ok := s.observedSnapshotEntry(a.RelPath)
 		if !ok {
 			fallback = append(fallback, qa)
@@ -316,6 +362,7 @@ func (s *execState) runRemoteMoveBatch(batch []queuedAction, writtenTargets map[
 		})
 	}
 	if len(reqs) > 0 {
+		s.setBatchActionState(submit, "running", "")
 		results := bm.BatchMoveIfUnchanged(provider.WithFreshMetadata(s.execCtx), reqs)
 		errs := make([]error, len(reqs))
 		for i := range errs {

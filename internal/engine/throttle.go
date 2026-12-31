@@ -964,6 +964,16 @@ func (p *ProgressTracker) Snapshot() TransferSnapshot {
 	}
 }
 
+func (p *ProgressTracker) hasSubscribers() bool {
+	if p.events == nil {
+		return false
+	}
+	if sa, ok := p.events.(SubscriberAwareEventSink); ok {
+		return sa.HasSubscribers()
+	}
+	return true
+}
+
 func (p *ProgressTracker) broadcastLoop(stopCh chan struct{}) {
 	defer p.wg.Done()
 	ticker := time.NewTicker(p.interval)
@@ -974,6 +984,15 @@ func (p *ProgressTracker) broadcastLoop(stopCh chan struct{}) {
 		case <-stopCh:
 			return
 		case <-ticker.C:
+			if !p.hasSubscribers() {
+				p.mu.RLock()
+				empty := len(p.active) == 0
+				p.mu.RUnlock()
+				if empty {
+					return
+				}
+				continue
+			}
 			snap := p.Snapshot()
 			if len(snap.Transfers) == 0 {
 				return

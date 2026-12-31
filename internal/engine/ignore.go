@@ -35,8 +35,76 @@ type ignoreRule struct {
 // IgnoreMatcher evaluates gitignore-style glob patterns against POSIX relative paths.
 type IgnoreMatcher struct {
 	rules              []ignoreRule
+	nonExtRules        []int                  // indices into rules excluding pure basename extension rules
+	extRulesCI         map[string]*ignoreRule // lowercase ".ext" -> highest-position case-insensitive ext rule
+	extRulesCS         map[string]*ignoreRule // exact ".ext" -> highest-position case-sensitive ext rule
 	hasNegatedAnchored bool
 	maxNegatedPos      int
+}
+
+// parsePureExtensionPattern recognizes non-anchored, non-dirOnly, non-negated
+// extension globs such as "*.tmp" or "*.[jJ][pP][gG]" so they can be matched in O(1).
+func parsePureExtensionPattern(pattern string) (ext string, caseInsensitive bool, ok bool) {
+	if len(pattern) < 3 || pattern[0] != '*' || pattern[1] != '.' {
+		return "", false, false
+	}
+	rest := pattern[2:]
+	if !strings.ContainsAny(rest, "*?[") {
+		return "." + rest, false, true
+	}
+	var b strings.Builder
+	b.Grow(len(rest) + 1)
+	b.WriteByte('.')
+	hasPair := false
+	for i := 0; i < len(rest); {
+		ch := rest[i]
+		if ch == '*' || ch == '?' {
+			return "", false, false
+		}
+		if ch == '[' {
+			// Match strictly [aA] or [Aa] single ASCII letter pairs.
+			if i+3 >= len(rest) || rest[i+3] != ']' {
+				return "", false, false
+			}
+			c1, c2 := rest[i+1], rest[i+2]
+			l1, l2 := toLowerASCIIByte(c1), toLowerASCIIByte(c2)
+			if l1 < 'a' || l1 > 'z' || l1 != l2 || c1 == c2 {
+				return "", false, false
+			}
+			b.WriteByte(l1)
+			hasPair = true
+			i += 4
+			continue
+		}
+		b.WriteByte(toLowerASCIIByte(ch))
+		i++
+	}
+	if !hasPair {
+		return "", false, false
+	}
+	return b.String(), true, true
+}
+
+func toLowerASCIIByte(c byte) byte {
+	if c >= 'A' && c <= 'Z' {
+		return c + ('a' - 'A')
+	}
+	return c
+}
+
+func toLowerASCII(s string) string {
+	for i := 0; i < len(s); i++ {
+		if s[i] >= 'A' && s[i] <= 'Z' {
+			var b strings.Builder
+			b.Grow(len(s))
+			b.WriteString(s[:i])
+			for j := i; j < len(s); j++ {
+				b.WriteByte(toLowerASCIIByte(s[j]))
+			}
+			return b.String()
+		}
+	}
+	return s
 }
 
 // NewIgnoreMatcher compiles a slice of gitignore-style pattern strings.
@@ -118,11 +186,33 @@ func NewIgnoreMatcher(patterns []string) *IgnoreMatcher {
 		}
 		rules = append(rules, r)
 	}
-	return &IgnoreMatcher{
+	m := &IgnoreMatcher{
 		rules:              rules,
 		hasNegatedAnchored: hasNegatedAnchored,
 		maxNegatedPos:      maxNegatedPos,
 	}
+	m.nonExtRules = make([]int, 0, len(rules))
+	for i := range m.rules {
+		r := &m.rules[i]
+		if !r.anchored && !r.dirOnly && !r.negated && r.hasGlob {
+			if ext, ci, ok := parsePureExtensionPattern(r.pattern); ok {
+				if ci {
+					if m.extRulesCI == nil {
+						m.extRulesCI = make(map[string]*ignoreRule)
+					}
+					m.extRulesCI[ext] = r
+				} else {
+					if m.extRulesCS == nil {
+						m.extRulesCS = make(map[string]*ignoreRule)
+					}
+					m.extRulesCS[ext] = r
+				}
+				continue
+			}
+		}
+		m.nonExtRules = append(m.nonExtRules, i)
+	}
+	return m
 }
 
 // Empty reports whether the matcher has no active rules.
@@ -229,8 +319,33 @@ func (m *IgnoreMatcher) matchRule(relPath string, isDir bool) (*ignoreRule, stri
 func (m *IgnoreMatcher) matchSingle(p string, isDir bool, parent *ignoreRule) *ignoreRule {
 	base := path.Base(p)
 
-	for i := len(m.rules) - 1; i >= 0; i-- {
-		r := &m.rules[i]
+	var bestExt *ignoreRule
+	if len(m.extRulesCI) > 0 || len(m.extRulesCS) > 0 {
+		if dot := strings.LastIndexByte(base, '.'); dot >= 0 {
+			ext := base[dot:]
+			if len(m.extRulesCS) > 0 {
+				if r := m.extRulesCS[ext]; r != nil {
+					bestExt = r
+				}
+			}
+			if len(m.extRulesCI) > 0 {
+				if r := m.extRulesCI[toLowerASCII(ext)]; r != nil && (bestExt == nil || r.position > bestExt.position) {
+					bestExt = r
+				}
+			}
+		}
+	}
+
+	minPos := 0
+	if bestExt != nil {
+		minPos = bestExt.position
+	}
+
+	for idx := len(m.nonExtRules) - 1; idx >= 0; idx-- {
+		r := &m.rules[m.nonExtRules[idx]]
+		if r.position < minPos {
+			break
+		}
 		// Only explicit paths reopen excluded directories during a scan.
 		if r.negated && !r.anchored && parent != nil && !parent.negated {
 			continue
@@ -261,7 +376,7 @@ func (m *IgnoreMatcher) matchSingle(p string, isDir bool, parent *ignoreRule) *i
 			return r
 		}
 	}
-	return nil
+	return bestExt
 }
 
 // matchGlobSegment matches a single path segment against a glob pattern (*, ?, [...]).

@@ -323,6 +323,11 @@ func (h *WSHub) ClientCount() int {
 	return int(h.clientCount.Load())
 }
 
+// HasSubscribers reports whether at least one WebSocket client is currently connected.
+func (h *WSHub) HasSubscribers() bool {
+	return h.clientCount.Load() > 0
+}
+
 // Broadcast serializes an event and delivers it non-blockingly to all clients.
 // Transient transfer.snapshot frames are coalesced in a dedicated 1-slot buffer
 // per client so critical events are never dropped.

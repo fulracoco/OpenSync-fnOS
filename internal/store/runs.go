@@ -607,6 +607,167 @@ func (s *Store) UpdateSyncActionState(ctx context.Context, actionID int64, state
 	return nil
 }
 
+// BatchUpdateSyncActionState updates the state and error_msg of multiple sync actions
+// in a single SQLite transaction.
+func (s *Store) BatchUpdateSyncActionState(ctx context.Context, actionIDs []int64, state, errMsg string) error {
+	if len(actionIDs) == 0 {
+		return nil
+	}
+	if len(actionIDs) == 1 {
+		return s.UpdateSyncActionState(ctx, actionIDs[0], state, errMsg)
+	}
+	tx, err := s.writeDB.BeginTx(ctx, nil)
+	if err != nil {
+		return fmt.Errorf("begin batch update sync action state: %w", err)
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	stmt, err := tx.PrepareContext(ctx, `
+		UPDATE sync_actions
+		SET state = ?,
+		    error_msg = ?,
+		    retry_count = CASE WHEN ? = 'failed' THEN retry_count + 1 ELSE retry_count END,
+		    updated_at = ?
+		WHERE id = ?;
+	`)
+	if err != nil {
+		return fmt.Errorf("prepare batch update sync action state: %w", err)
+	}
+	defer stmt.Close()
+
+	now := time.Now().Unix()
+	for _, id := range actionIDs {
+		if _, err := stmt.ExecContext(ctx, state, errMsg, state, now, id); err != nil {
+			return fmt.Errorf("batch update sync action %d state: %w", id, err)
+		}
+	}
+	if err := tx.Commit(); err != nil {
+		return fmt.Errorf("commit batch update sync action state: %w", err)
+	}
+	return nil
+}
+
+// ActionCommitItem describes one completed action to commit in BatchCommitActionResults.
+type ActionCommitItem struct {
+	ActionID       int64
+	BaselineUpsert *TreeBaselineRow
+	BaselineDelete string
+	Log            TransferLog
+}
+
+// BatchCommitActionResults commits multiple completed actions (marking sync_actions done,
+// updating tree_baseline, resolving open skipped conflicts, and inserting transfer_logs)
+// inside a single SQLite transaction.
+func (s *Store) BatchCommitActionResults(ctx context.Context, taskID string, items []ActionCommitItem) error {
+	if len(items) == 0 {
+		return nil
+	}
+	if len(items) == 1 {
+		it := items[0]
+		return s.CommitActionResult(ctx, taskID, it.ActionID, it.BaselineUpsert, it.BaselineDelete, it.Log)
+	}
+	tx, err := s.writeDB.BeginTx(ctx, nil)
+	if err != nil {
+		return fmt.Errorf("begin batch commit action results: %w", err)
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	now := time.Now().Unix()
+	markDoneStmt, err := tx.PrepareContext(ctx, `
+		UPDATE sync_actions
+		SET state = 'done', error_msg = '', updated_at = ?
+		WHERE id = ? AND task_id = ?;
+	`)
+	if err != nil {
+		return fmt.Errorf("prepare batch mark sync action done: %w", err)
+	}
+	defer markDoneStmt.Close()
+
+	deleteBaseStmt, err := tx.PrepareContext(ctx,
+		"DELETE FROM tree_baseline WHERE task_id = ? AND rel_path = ?;")
+	if err != nil {
+		return fmt.Errorf("prepare batch delete tree_baseline: %w", err)
+	}
+	defer deleteBaseStmt.Close()
+
+	upsertBaseStmt, err := tx.PrepareContext(ctx, upsertBaselineSQL)
+	if err != nil {
+		return fmt.Errorf("prepare batch upsert tree_baseline: %w", err)
+	}
+	defer upsertBaseStmt.Close()
+
+	resolveConflictStmt, err := tx.PrepareContext(ctx, `
+		UPDATE conflicts
+		SET status = 'resolved', resolved_at = ?
+		WHERE task_id = ?
+		  AND status = 'open'
+		  AND resolution_applied = 'skipped'
+		  AND conflict_copy_path = ''
+		  AND rel_path = ?;
+	`)
+	if err != nil {
+		return fmt.Errorf("prepare batch resolve skipped conflicts: %w", err)
+	}
+	defer resolveConflictStmt.Close()
+
+	insertLogStmt, err := tx.PrepareContext(ctx, `
+		INSERT INTO transfer_logs(
+			task_id, run_id, action_type, rel_path, target_path,
+			bytes, duration_ms, status, error_msg, created_at
+		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?);
+	`)
+	if err != nil {
+		return fmt.Errorf("prepare batch insert transfer_log: %w", err)
+	}
+	defer insertLogStmt.Close()
+
+	for _, it := range items {
+		if it.ActionID > 0 {
+			if _, err := markDoneStmt.ExecContext(ctx, now, it.ActionID, taskID); err != nil {
+				return fmt.Errorf("batch mark sync action %d done: %w", it.ActionID, err)
+			}
+		}
+		if it.BaselineDelete != "" {
+			if _, err := deleteBaseStmt.ExecContext(ctx, taskID, it.BaselineDelete); err != nil {
+				return fmt.Errorf("batch delete tree_baseline %q: %w", it.BaselineDelete, err)
+			}
+		}
+		if it.BaselineUpsert != nil {
+			if _, err := upsertBaseStmt.ExecContext(ctx, baselineUpsertArgs(taskID, *it.BaselineUpsert, now)...); err != nil {
+				return fmt.Errorf("batch upsert tree_baseline %q: %w", it.BaselineUpsert.RelPath, err)
+			}
+			if it.BaselineUpsert.RelPath != "" {
+				if _, err := resolveConflictStmt.ExecContext(ctx, now, taskID, it.BaselineUpsert.RelPath); err != nil {
+					return fmt.Errorf("batch resolve open skipped conflicts for %q: %w", it.BaselineUpsert.RelPath, err)
+				}
+			}
+		}
+		log := it.Log
+		if log.TaskID == "" {
+			log.TaskID = taskID
+		}
+		if log.Status == "" {
+			log.Status = "success"
+		}
+		if log.CreatedAt == 0 {
+			log.CreatedAt = now
+		}
+		if log.ActionType != "" {
+			if _, err := insertLogStmt.ExecContext(ctx,
+				log.TaskID, log.RunID, log.ActionType, log.RelPath, log.TargetPath,
+				log.Bytes, log.DurationMs, log.Status, log.ErrorMsg, log.CreatedAt,
+			); err != nil {
+				return fmt.Errorf("batch insert transfer_log for action %d: %w", it.ActionID, err)
+			}
+		}
+	}
+
+	if err := tx.Commit(); err != nil {
+		return fmt.Errorf("commit batch action results: %w", err)
+	}
+	return nil
+}
+
 // CheckpointSyncActionProgress persists step-level progress for a still-unfinished
 // multi-step action so an interrupted process can validate and resume it.
 func (s *Store) CheckpointSyncActionProgress(ctx context.Context, actionID int64, progressJSON string) error {

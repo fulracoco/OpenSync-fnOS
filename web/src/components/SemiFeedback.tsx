@@ -1,4 +1,4 @@
-import type { CSSProperties, ReactNode } from 'react';
+import { lazy, Suspense, type ReactNode } from 'react';
 import {
   Badge,
   Card,
@@ -13,20 +13,8 @@ import {
 } from '@douyinfe/semi-ui';
 import type { BadgeType } from '@douyinfe/semi-ui/lib/es/badge';
 import type { TagColor } from '@douyinfe/semi-ui/lib/es/tag';
-import {
-  IllustrationFailure,
-  IllustrationFailureDark,
-  IllustrationIdle,
-  IllustrationIdleDark,
-  IllustrationNoAccess,
-  IllustrationNoAccessDark,
-  IllustrationNoContent,
-  IllustrationNoContentDark,
-  IllustrationNoResult,
-  IllustrationNoResultDark,
-  IllustrationSuccess,
-  IllustrationSuccessDark,
-} from '@douyinfe/semi-illustrations';
+
+const LazySemiIllustration = lazy(() => import('./SemiIllustrations'));
 
 const { Text } = Typography;
 
@@ -52,40 +40,19 @@ export interface EmptyStateProps {
 }
 
 function getIllustrationPair(variant: EmptyVariant, sizePx: number) {
-  const svgStyle: CSSProperties = { width: sizePx, height: sizePx };
-  switch (variant) {
-    case 'noResult':
-      return {
-        image: <IllustrationNoResult style={svgStyle} />,
-        darkModeImage: <IllustrationNoResultDark style={svgStyle} />,
-      };
-    case 'idle':
-      return {
-        image: <IllustrationIdle style={svgStyle} />,
-        darkModeImage: <IllustrationIdleDark style={svgStyle} />,
-      };
-    case 'success':
-      return {
-        image: <IllustrationSuccess style={svgStyle} />,
-        darkModeImage: <IllustrationSuccessDark style={svgStyle} />,
-      };
-    case 'failure':
-      return {
-        image: <IllustrationFailure style={svgStyle} />,
-        darkModeImage: <IllustrationFailureDark style={svgStyle} />,
-      };
-    case 'noAccess':
-      return {
-        image: <IllustrationNoAccess style={svgStyle} />,
-        darkModeImage: <IllustrationNoAccessDark style={svgStyle} />,
-      };
-    case 'noContent':
-    default:
-      return {
-        image: <IllustrationNoContent style={svgStyle} />,
-        darkModeImage: <IllustrationNoContentDark style={svgStyle} />,
-      };
-  }
+  const placeholder = <div style={{ width: sizePx, height: sizePx }} aria-hidden="true" />;
+  return {
+    image: (
+      <Suspense fallback={placeholder}>
+        <LazySemiIllustration variant={variant} sizePx={sizePx} />
+      </Suspense>
+    ),
+    darkModeImage: (
+      <Suspense fallback={placeholder}>
+        <LazySemiIllustration variant={variant} sizePx={sizePx} dark />
+      </Suspense>
+    ),
+  };
 }
 
 export function EmptyState({

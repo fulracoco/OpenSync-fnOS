@@ -1217,16 +1217,6 @@ func resetTaskScanStateTx(ctx context.Context, tx *sql.Tx, taskID string) error 
 
 // LoadBaseline loads all baseline tree entries for taskID keyed by rel_path.
 func (s *Store) LoadBaseline(ctx context.Context, taskID string) (map[string]TreeBaselineRow, error) {
-	var count int
-	if err := s.readDB.QueryRowContext(ctx,
-		"SELECT COUNT(*) FROM tree_baseline WHERE task_id = ?;", taskID,
-	).Scan(&count); err != nil {
-		return nil, fmt.Errorf("count tree_baseline for %s: %w", taskID, err)
-	}
-	if count < 0 {
-		count = 0
-	}
-
 	rows, err := s.readDB.QueryContext(ctx, `
 		SELECT rel_path, parent_path, entry_type, size,
 		       local_mtime_ns, local_dev, local_ino, local_hash_algo, local_hash,
@@ -1239,7 +1229,12 @@ func (s *Store) LoadBaseline(ctx context.Context, taskID string) (map[string]Tre
 	}
 	defer rows.Close()
 
-	res := make(map[string]TreeBaselineRow, count)
+	hintKey := "base:" + taskID
+	hint := 0
+	if v, ok := s.treeCountHints.Load(hintKey); ok {
+		hint = v.(int)
+	}
+	res := make(map[string]TreeBaselineRow, hint)
 	parentIntern := make(map[string]string)
 	var row TreeBaselineRow
 	var localDev, localIno int64
@@ -1262,7 +1257,11 @@ func (s *Store) LoadBaseline(ctx context.Context, taskID string) (map[string]Tre
 		row.LocalIno = uint64(localIno)
 		res[row.RelPath] = row
 	}
-	return res, rows.Err()
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	s.treeCountHints.Store(hintKey, len(res))
+	return res, nil
 }
 
 func deletePathsTx(ctx context.Context, tx *sql.Tx, table, batchSQL, singleSQL, taskID string, deletes []string) error {
@@ -1463,16 +1462,6 @@ func (s *Store) BatchUpdateBaseline(ctx context.Context, taskID string, upserts 
 
 // LoadLocalTree loads all local tree entries for taskID keyed by rel_path.
 func (s *Store) LoadLocalTree(ctx context.Context, taskID string) (map[string]TreeLocalRow, error) {
-	var count int
-	if err := s.readDB.QueryRowContext(ctx,
-		"SELECT COUNT(*) FROM tree_local WHERE task_id = ?;", taskID,
-	).Scan(&count); err != nil {
-		return nil, fmt.Errorf("count tree_local for %s: %w", taskID, err)
-	}
-	if count < 0 {
-		count = 0
-	}
-
 	rows, err := s.readDB.QueryContext(ctx, `
 			SELECT rel_path, raw_rel_path, parent_path, entry_type, size, mtime_ns,
 			       dev, ino, hash_algo, hash, snapshot_id, scan_gen, dirty, skipped
@@ -1483,7 +1472,12 @@ func (s *Store) LoadLocalTree(ctx context.Context, taskID string) (map[string]Tr
 	}
 	defer rows.Close()
 
-	res := make(map[string]TreeLocalRow, count)
+	hintKey := "local:" + taskID
+	hint := 0
+	if v, ok := s.treeCountHints.Load(hintKey); ok {
+		hint = v.(int)
+	}
+	res := make(map[string]TreeLocalRow, hint)
 	parentIntern := make(map[string]string)
 	var row TreeLocalRow
 	var dev, ino int64
@@ -1506,7 +1500,11 @@ func (s *Store) LoadLocalTree(ctx context.Context, taskID string) (map[string]Tr
 		row.Skipped = skippedFlag != 0
 		res[row.RelPath] = row
 	}
-	return res, rows.Err()
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	s.treeCountHints.Store(hintKey, len(res))
+	return res, nil
 }
 
 func upsertLocalTreeChunkTx(ctx context.Context, tx *sql.Tx, taskID string, scanGen int64, chunk []TreeLocalRow) error {
@@ -1616,16 +1614,6 @@ func (s *Store) ApplyLocalDelta(ctx context.Context, taskID string, scanGen int6
 
 // LoadRemoteTree loads all remote tree entries for taskID keyed by rel_path.
 func (s *Store) LoadRemoteTree(ctx context.Context, taskID string) (map[string]TreeRemoteRow, error) {
-	var count int
-	if err := s.readDB.QueryRowContext(ctx,
-		"SELECT COUNT(*) FROM tree_remote WHERE task_id = ?;", taskID,
-	).Scan(&count); err != nil {
-		return nil, fmt.Errorf("count tree_remote for %s: %w", taskID, err)
-	}
-	if count < 0 {
-		count = 0
-	}
-
 	rows, err := s.readDB.QueryContext(ctx, `
 		SELECT rel_path, raw_rel_path, parent_path, entry_type, remote_id, remote_parent_id,
 		       size, mtime_ns, hash_algo, hash, etag, scan_gen, skipped
@@ -1636,7 +1624,12 @@ func (s *Store) LoadRemoteTree(ctx context.Context, taskID string) (map[string]T
 	}
 	defer rows.Close()
 
-	res := make(map[string]TreeRemoteRow, count)
+	hintKey := "remote:" + taskID
+	hint := 0
+	if v, ok := s.treeCountHints.Load(hintKey); ok {
+		hint = v.(int)
+	}
+	res := make(map[string]TreeRemoteRow, hint)
 	parentIntern := make(map[string]string)
 	remoteParentIntern := make(map[string]string)
 	var row TreeRemoteRow
@@ -1657,7 +1650,11 @@ func (s *Store) LoadRemoteTree(ctx context.Context, taskID string) (map[string]T
 		row.Skipped = skippedFlag != 0
 		res[row.RelPath] = row
 	}
-	return res, rows.Err()
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	s.treeCountHints.Store(hintKey, len(res))
+	return res, nil
 }
 
 func upsertRemoteTreeChunkTx(ctx context.Context, tx *sql.Tx, taskID string, scanGen int64, chunk []TreeRemoteRow) error {

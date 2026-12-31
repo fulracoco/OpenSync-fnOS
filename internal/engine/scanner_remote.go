@@ -1094,7 +1094,11 @@ func scanRemoteFullBFS(
 				return
 			}
 			cur := queue[0]
+			queue[0] = bfsRemoteDir{}
 			queue = queue[1:]
+			if len(queue) == 0 && cap(queue) > 256 {
+				queue = nil
+			}
 			mu.Unlock()
 
 			var rawItems []provider.RemoteEntry

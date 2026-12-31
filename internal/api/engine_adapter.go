@@ -1025,6 +1025,34 @@ func (a *StoreEngineAdapter) DeferPendingSyncActions(ctx context.Context, runID,
 	return a.store.DeferPendingSyncActions(ctx, runID, reason)
 }
 
+// BatchUpdateSyncActionState updates multiple sync action states in a single transaction.
+func (a *StoreEngineAdapter) BatchUpdateSyncActionState(ctx context.Context, actionIDs []int64, state, errMsg string) error {
+	return a.store.BatchUpdateSyncActionState(ctx, actionIDs, state, errMsg)
+}
+
+// BatchCommitActionResults commits multiple completed actions in a single transaction.
+func (a *StoreEngineAdapter) BatchCommitActionResults(ctx context.Context, taskID string, items []engine.ActionBatchCommitItem) error {
+	storeItems := make([]store.ActionCommitItem, len(items))
+	for i, it := range items {
+		var rowPtr *store.TreeBaselineRow
+		if it.BaselineUpsert != nil {
+			row := toStoreBaselineRow(taskID, *it.BaselineUpsert)
+			rowPtr = &row
+		}
+		storeItems[i] = store.ActionCommitItem{
+			ActionID:       it.ActionID,
+			BaselineUpsert: rowPtr,
+			BaselineDelete: it.BaselineDelete,
+			Log: store.TransferLog{
+				TaskID: it.Log.TaskID, RunID: it.Log.RunID, ActionType: it.Log.ActionType,
+				RelPath: it.Log.RelPath, TargetPath: it.Log.TargetPath, Bytes: it.Log.Bytes,
+				DurationMs: it.Log.DurationMs, Status: it.Log.Status, ErrorMsg: it.Log.ErrorMsg, CreatedAt: it.Log.CreatedAt,
+			},
+		}
+	}
+	return a.store.BatchCommitActionResults(ctx, taskID, storeItems)
+}
+
 func (a *StoreEngineAdapter) GlobalBandwidthLimits(ctx context.Context) (int, int) {
 	settings, err := a.getSettings(ctx)
 	if err != nil {

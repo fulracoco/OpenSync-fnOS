@@ -7,8 +7,10 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"sync"
 	"time"
 
+	"github.com/chenbin3625/OpenSync-fnOS/internal/config"
 	"github.com/chenbin3625/OpenSync-fnOS/internal/membudget"
 
 	_ "modernc.org/sqlite"
@@ -19,6 +21,12 @@ type Store struct {
 	dbPath  string
 	writeDB *sql.DB
 	readDB  *sql.DB
+
+	settingsMu     sync.RWMutex
+	settingsCached bool
+	settingsCache  config.AppSettings
+
+	treeCountHints sync.Map // key: "base:<taskID>"|"local:<taskID>"|"remote:<taskID>" -> int
 }
 
 // Open initializes SQLite WAL pools at dbPath and runs pending schema migrations.
@@ -27,18 +35,22 @@ func Open(ctx context.Context, dbPath string) (*Store, error) {
 		return nil, fmt.Errorf("create data dir: %w", err)
 	}
 
-	writeCacheKiB, readCacheKiB, readConns, tempStore := sqliteMemoryProfile()
-	writeParams := url.Values{
-		"_pragma": {
-			"journal_mode(WAL)",
-			"synchronous(NORMAL)",
-			"busy_timeout(5000)",
-			"foreign_keys(ON)",
-			"journal_size_limit(67108864)",
-			fmt.Sprintf("cache_size(%d)", writeCacheKiB),
-			fmt.Sprintf("temp_store(%s)", tempStore),
-		},
+	totalMem := membudget.SystemMemoryBytes()
+	writeCacheKiB, readCacheKiB, readConns, tempStore := sqliteMemoryProfileFor(totalMem)
+	mmapSize := sqliteMmapSizeFor(totalMem)
+	writePragmas := []string{
+		"journal_mode(WAL)",
+		"synchronous(NORMAL)",
+		"busy_timeout(5000)",
+		"foreign_keys(ON)",
+		"journal_size_limit(67108864)",
+		fmt.Sprintf("cache_size(%d)", writeCacheKiB),
+		fmt.Sprintf("temp_store(%s)", tempStore),
 	}
+	if mmapSize > 0 {
+		writePragmas = append(writePragmas, fmt.Sprintf("mmap_size(%d)", mmapSize))
+	}
+	writeParams := url.Values{"_pragma": writePragmas}
 	writeDSN := (&url.URL{
 		Scheme:   "file",
 		Path:     filepath.ToSlash(dbPath),
@@ -55,14 +67,16 @@ func Open(ctx context.Context, dbPath string) (*Store, error) {
 		return nil, fmt.Errorf("ping write db: %w", err)
 	}
 
-	readParams := url.Values{
-		"_pragma": {
-			"query_only(ON)",
-			"busy_timeout(5000)",
-			fmt.Sprintf("cache_size(%d)", readCacheKiB),
-			fmt.Sprintf("temp_store(%s)", tempStore),
-		},
+	readPragmas := []string{
+		"query_only(ON)",
+		"busy_timeout(5000)",
+		fmt.Sprintf("cache_size(%d)", readCacheKiB),
+		fmt.Sprintf("temp_store(%s)", tempStore),
 	}
+	if mmapSize > 0 {
+		readPragmas = append(readPragmas, fmt.Sprintf("mmap_size(%d)", mmapSize))
+	}
+	readParams := url.Values{"_pragma": readPragmas}
 	readDSN := (&url.URL{
 		Scheme:   "file",
 		Path:     filepath.ToSlash(dbPath),
@@ -91,6 +105,8 @@ func Open(ctx context.Context, dbPath string) (*Store, error) {
 		_ = s.Close()
 		return nil, fmt.Errorf("migrate db: %w", err)
 	}
+	// Populate sqlite_stat1 on startup so long-running daemons get accurate query plans.
+	_, _ = s.writeDB.ExecContext(ctx, "PRAGMA optimize=0x10002;")
 	return s, nil
 }
 
@@ -109,6 +125,17 @@ func sqliteMemoryProfileFor(total int64) (writeCacheKiB, readCacheKiB, readConns
 		return -8000, -4000, 4, "MEMORY"
 	default:
 		return -16000, -8000, 4, "MEMORY"
+	}
+}
+
+func sqliteMmapSizeFor(total int64) int64 {
+	switch {
+	case total <= 2<<30:
+		return 0
+	case total <= 4<<30:
+		return 64 << 20
+	default:
+		return 128 << 20
 	}
 }
 

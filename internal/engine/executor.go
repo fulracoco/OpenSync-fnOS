@@ -139,6 +139,7 @@ type execState struct {
 	exec              *Executor
 	actionStore       ActionQueueStore
 	actionCommitStore ActionCommitStore
+	actionBatchStore  ActionBatchCommitStore
 	task              TaskSpec
 	run               *RunRecord
 	backend           provider.Backend
@@ -167,6 +168,7 @@ type execState struct {
 	preparedDownloads   map[string]stagedDownload
 	replacementQuota    bool
 	failedPaths         map[string]bool
+	failedAncestors     map[string]bool
 	failedUpload        bool
 	failedDownload      bool
 	failedMove          bool
@@ -259,6 +261,10 @@ func (e *Executor) executeWithOutcome(
 	if acs, ok := e.store.(ActionCommitStore); ok {
 		actionCommitStore = acs
 	}
+	var actionBatchStore ActionBatchCommitStore
+	if abs, ok := e.store.(ActionBatchCommitStore); ok {
+		actionBatchStore = abs
+	}
 	var pacer *provider.AdaptivePacer
 	if pp, ok := backend.(provider.PacerProvider); ok {
 		pacer = pp.Pacer()
@@ -268,6 +274,7 @@ func (e *Executor) executeWithOutcome(
 		exec:              e,
 		actionStore:       actionStore,
 		actionCommitStore: actionCommitStore,
+		actionBatchStore:  actionBatchStore,
 		task:              task,
 		run:               run,
 		backend:           backend,
@@ -282,6 +289,7 @@ func (e *Executor) executeWithOutcome(
 		pacer:             pacer,
 		baseline:          baseCopy,
 		failedPaths:       make(map[string]bool),
+		failedAncestors:   make(map[string]bool),
 		execCtx:           execCtx,
 		execCancel:        execCancel,
 		commitCtx:         context.WithoutCancel(ctx),
@@ -799,6 +807,11 @@ func (s *execState) recordFailure(relPath string, err error) {
 	s.run.FailedCnt++
 	if relPath != "" {
 		s.failedPaths[relPath] = true
+		for i := 0; i < len(relPath); i++ {
+			if relPath[i] == '/' {
+				s.failedAncestors[relPath[:i]] = true
+			}
+		}
 	}
 	if s.firstErr == nil || (IsInsufficientSpace(err) && !IsInsufficientSpace(s.firstErr)) {
 		s.firstErr = err
@@ -831,13 +844,7 @@ func (s *execState) recordBatchCompletion(direction string, bytes int64) {
 func (s *execState) hasFailedDescendant(dir string) bool {
 	s.runMu.Lock()
 	defer s.runMu.Unlock()
-	prefix := dir + "/"
-	for p := range s.failedPaths {
-		if p == dir || strings.HasPrefix(p, prefix) {
-			return true
-		}
-	}
-	return false
+	return s.failedPaths[dir] || s.failedAncestors[dir]
 }
 
 func (s *execState) recordActionFailure(actionType ActionType, relPath string, err error) {
@@ -911,9 +918,14 @@ func (s *execState) hasRelatedFailure(rel string) bool {
 	}
 	s.runMu.Lock()
 	defer s.runMu.Unlock()
-	prefix := rel + "/"
-	for p := range s.failedPaths {
-		if p == rel || strings.HasPrefix(p, prefix) || strings.HasPrefix(rel, p+"/") {
+	if len(s.failedPaths) == 0 {
+		return false
+	}
+	if s.failedPaths[rel] || s.failedAncestors[rel] {
+		return true
+	}
+	for i := 0; i < len(rel); i++ {
+		if rel[i] == '/' && s.failedPaths[rel[:i]] {
 			return true
 		}
 	}
@@ -1241,6 +1253,31 @@ func (s *execState) setActionState(actionID int64, state, errMsg string) {
 	cctx, cancel := context.WithTimeout(s.commitCtx, baselineCommitTimeout)
 	defer cancel()
 	_ = s.actionStore.UpdateSyncActionState(cctx, actionID, state, errMsg)
+}
+
+func (s *execState) setBatchActionState(batch []queuedAction, state, errMsg string) {
+	if len(batch) == 0 {
+		return
+	}
+	if s.actionBatchStore != nil {
+		ids := make([]int64, 0, len(batch))
+		for _, qa := range batch {
+			if qa.id > 0 {
+				ids = append(ids, qa.id)
+			}
+		}
+		if len(ids) > 0 {
+			cctx, cancel := context.WithTimeout(s.commitCtx, baselineCommitTimeout)
+			err := s.actionBatchStore.BatchUpdateSyncActionState(cctx, ids, state, errMsg)
+			cancel()
+			if err == nil {
+				return
+			}
+		}
+	}
+	for _, qa := range batch {
+		s.setActionState(qa.id, state, errMsg)
+	}
 }
 
 func (s *execState) isOneDrive() bool {

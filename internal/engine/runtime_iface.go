@@ -216,6 +216,21 @@ type ActionCommitStore interface {
 	DeferPendingSyncActions(ctx context.Context, runID, reason string) error
 }
 
+// ActionBatchCommitItem represents one completed action in a batched DB commit.
+type ActionBatchCommitItem struct {
+	ActionID       int64
+	BaselineUpsert *BaselineEntry
+	BaselineDelete string
+	Log            TransferLogEntry
+}
+
+// ActionBatchCommitStore is an optional extension of StateStore for committing
+// batches of sync actions (e.g. batched remote deletes/moves) in one SQLite transaction.
+type ActionBatchCommitStore interface {
+	BatchUpdateSyncActionState(ctx context.Context, actionIDs []int64, state, errMsg string) error
+	BatchCommitActionResults(ctx context.Context, taskID string, items []ActionBatchCommitItem) error
+}
+
 // LocalTreeLoader is an optional extension of StateStore that loads the previously
 // persisted tree_local snapshot so incremental watch/delta passes and cross-side
 // content verification can reuse cached local entries and hashes.
@@ -336,6 +351,12 @@ type TaskBackendOpener interface {
 // remote.alert, system.alert) to connected WebSocket clients.
 type EventSink interface {
 	Broadcast(eventType string, payload any)
+}
+
+// SubscriberAwareEventSink is an optional EventSink extension allowing producers
+// like ProgressTracker to skip building expensive snapshots when zero clients listen.
+type SubscriberAwareEventSink interface {
+	HasSubscribers() bool
 }
 
 // ActiveTransfer represents one currently active upload or download in flight.

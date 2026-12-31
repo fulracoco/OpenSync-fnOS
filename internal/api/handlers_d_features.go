@@ -190,10 +190,20 @@ func (s *Server) handleReadNotifications(w http.ResponseWriter, r *http.Request)
 }
 
 func (s *Server) ensureNotificationV2Locked(ctx context.Context) error {
-	return s.store.EnsureNotificationSettingsV2(ctx, s.cipher)
+	if s.notificationV2Ready.Load() {
+		return nil
+	}
+	if err := s.store.EnsureNotificationSettingsV2(ctx, s.cipher); err != nil {
+		return err
+	}
+	s.notificationV2Ready.Store(true)
+	return nil
 }
 
 func (s *Server) ensureNotificationV2(ctx context.Context) error {
+	if s.notificationV2Ready.Load() {
+		return nil
+	}
 	s.notificationMu.Lock()
 	defer s.notificationMu.Unlock()
 	return s.ensureNotificationV2Locked(ctx)
@@ -923,6 +933,10 @@ func (s *Server) refreshPersistentAlertsWithSettings(ctx context.Context, settin
 	if err != nil {
 		return err
 	}
+	openByKey := make(map[[2]string]store.NotificationEvent, len(open))
+	for _, alert := range open {
+		openByKey[[2]string{alert.EventType, alert.EventKey}] = alert
+	}
 	for _, alert := range open {
 		if alert.EventType == "test" || alert.EventType == "watch_degraded" && s.scheduler == nil {
 			continue
@@ -938,16 +952,33 @@ func (s *Server) refreshPersistentAlertsWithSettings(ctx context.Context, settin
 	}
 	if settings.Events["daily_summary"] {
 		yesterday := now.AddDate(0, 0, -1)
-		stats, err := s.store.TransferStatsForDay(ctx, yesterday)
-		if err != nil {
-			return err
-		}
 		date := yesterday.Format(time.DateOnly)
-		summary := newAlert("daily_summary", date, "同步每日摘要", fmt.Sprintf("%s 上传 %d，下载 %d，失败 %d。当前有 %d 项待处理", date, stats.UploadedCnt, stats.DownloadedCnt, stats.FailedCnt, len(current)))
-		summary.ID, summary.Status = "summary-"+date, "summary"
-		alerts = append(alerts, summary)
+		s.dailySummaryMu.Lock()
+		alreadyComputed := s.lastDailySummaryDate == date
+		s.dailySummaryMu.Unlock()
+		if !alreadyComputed {
+			stats, err := s.store.TransferStatsForDay(ctx, yesterday)
+			if err != nil {
+				return err
+			}
+			summary := newAlert("daily_summary", date, "同步每日摘要", fmt.Sprintf("%s 上传 %d，下载 %d，失败 %d。当前有 %d 项待处理", date, stats.UploadedCnt, stats.DownloadedCnt, stats.FailedCnt, len(current)))
+			summary.ID, summary.Status = "summary-"+date, "summary"
+			alerts = append(alerts, summary)
+			s.dailySummaryMu.Lock()
+			s.lastDailySummaryDate = date
+			s.dailySummaryMu.Unlock()
+		}
 	}
 	for _, alert := range alerts {
+		if alert.Status == "open" {
+			if existing, ok := openByKey[[2]string{alert.EventType, alert.EventKey}]; ok &&
+				existing.Title == alert.Title &&
+				existing.Message == alert.Message &&
+				existing.TaskID == alert.TaskID &&
+				existing.RemoteID == alert.RemoteID {
+				continue
+			}
+		}
 		if err := s.store.SaveNotificationEvent(ctx, alert, resolveNotificationChannels(settings, channels, alert.EventType)); err != nil {
 			return err
 		}

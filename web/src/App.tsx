@@ -185,7 +185,6 @@ const TaskListTabSlot = memo(function TaskListTabSlot({
   onCreateTask: () => void;
   onEditTask: (task: SyncTaskItem) => void;
 }) {
-  const transferSnapshot = useWSStore((s) => s.transferSnapshot);
   return (
     <TaskListTab
       remote={remote}
@@ -193,11 +192,8 @@ const TaskListTabSlot = memo(function TaskListTabSlot({
       approvalTask={approvalTask}
       setApprovalTaskId={setApprovalTaskId}
       loading={loading}
-      activeTransfers={transferSnapshot.transfers}
       allTasks={allTasks}
       remotes={remotes}
-      taskProgress={transferSnapshot.task_progress ?? EMPTY_TASK_PROGRESS}
-      scanProgress={transferSnapshot.scan_progress ?? EMPTY_SCAN_PROGRESS}
       onRefresh={onRefresh}
       onCreateTask={onCreateTask}
       onEditTask={onEditTask}
@@ -341,9 +337,6 @@ export default function App() {
     return Array.from(ids).sort().join('\0');
   });
   const lastAlert = useWSStore((s) => s.lastAlert);
-  const taskStateRevision = useWSStore((s) => s.taskStateRevision);
-  const conflictRevision = useWSStore((s) => s.conflictRevision);
-  const auditRevision = useWSStore((s) => s.auditRevision);
   const clearAlert = useWSStore((s) => s.clearAlert);
 
   const hasConnectedOnceRef = useRef(false);
@@ -508,6 +501,12 @@ export default function App() {
     void queryClient.invalidateQueries({ queryKey: ['credential-expiry'] });
   }, [queryClient]);
 
+  const refreshTasks = useCallback(() => {
+    void queryClient.invalidateQueries({ queryKey: ['tasks'] });
+    void queryClient.invalidateQueries({ queryKey: ['system-stats'] });
+    void queryClient.invalidateQueries({ queryKey: ['pending-center'] });
+  }, [queryClient]);
+
   const serviceUnavailable = Boolean(remotesError && remotes.length === 0);
   const staleDataError = Boolean(
     remotes.length > 0 && (remotesError || tasksError || statsError),
@@ -615,28 +614,47 @@ export default function App() {
     }
   }, [isMobile, mobileDrawerOpen]);
 
-  // Coalesce task/remote state invalidations on live WS task.state frames (omit system-info)
+  // Bridge live WS revision counters to TanStack Query without re-rendering root App.
+  // Trailing debounce coalesces rapid bursts (e.g. queued -> scanning -> diffing -> running).
   useEffect(() => {
-    if (taskStateRevision === 0) return;
-    if (taskStateRefreshTimerRef.current !== null) return;
-    taskStateRefreshTimerRef.current = window.setTimeout(() => {
-      taskStateRefreshTimerRef.current = null;
-      void queryClient.invalidateQueries({ queryKey: ['tasks'] });
-      void queryClient.invalidateQueries({ queryKey: ['remotes'] });
-      void queryClient.invalidateQueries({ queryKey: ['system-stats'] });
-    }, 350);
-  }, [taskStateRevision, queryClient]);
-
-  useEffect(() => {
-    if (auditRevision === 0) return;
-    if (auditRefreshTimerRef.current !== null) return;
-    auditRefreshTimerRef.current = window.setTimeout(() => {
-      auditRefreshTimerRef.current = null;
-      void queryClient.invalidateQueries({ queryKey: ['audits'] });
-      void queryClient.invalidateQueries({ queryKey: ['audit-items'] });
-      void queryClient.invalidateQueries({ queryKey: ['tasks'] });
-    }, 350);
-  }, [auditRevision, queryClient]);
+    return useWSStore.subscribe((state, prev) => {
+      if (state.taskStateRevision !== prev.taskStateRevision && state.taskStateRevision > 0) {
+        if (taskStateRefreshTimerRef.current !== null) {
+          window.clearTimeout(taskStateRefreshTimerRef.current);
+        }
+        taskStateRefreshTimerRef.current = window.setTimeout(() => {
+          taskStateRefreshTimerRef.current = null;
+          void queryClient.invalidateQueries({ queryKey: ['tasks'] });
+          void queryClient.invalidateQueries({ queryKey: ['remotes'] });
+          void queryClient.invalidateQueries({ queryKey: ['system-stats'] });
+        }, 400);
+      }
+      if (state.auditRevision !== prev.auditRevision && state.auditRevision > 0) {
+        if (auditRefreshTimerRef.current !== null) {
+          window.clearTimeout(auditRefreshTimerRef.current);
+        }
+        auditRefreshTimerRef.current = window.setTimeout(() => {
+          auditRefreshTimerRef.current = null;
+          void queryClient.invalidateQueries({ queryKey: ['audits'] });
+          void queryClient.invalidateQueries({ queryKey: ['audit-items'] });
+          void queryClient.invalidateQueries({ queryKey: ['tasks'] });
+        }, 400);
+      }
+      if (state.conflictRevision !== prev.conflictRevision && state.conflictRevision > 0) {
+        if (conflictRefreshTimerRef.current !== null) {
+          window.clearTimeout(conflictRefreshTimerRef.current);
+        }
+        conflictRefreshTimerRef.current = window.setTimeout(() => {
+          conflictRefreshTimerRef.current = null;
+          void queryClient.invalidateQueries({ queryKey: ['conflicts'] });
+          void queryClient.invalidateQueries({ queryKey: ['global-conflicts'] });
+          void queryClient.invalidateQueries({ queryKey: ['pending-center'] });
+          void queryClient.invalidateQueries({ queryKey: ['system-info'] });
+          void queryClient.invalidateQueries({ queryKey: ['system-stats'] });
+        }, 800);
+      }
+    });
+  }, [queryClient]);
 
   // Keep selectedRemoteId valid and persisted in sessionStorage
   useEffect(() => {
@@ -689,19 +707,7 @@ export default function App() {
     return () => window.clearTimeout(timer);
   }, [wsStatus]);
 
-  // Coalesce bursts of live conflicts before refreshing the center and lists.
-  useEffect(() => {
-    if (conflictRevision === 0) return;
-    if (conflictRefreshTimerRef.current !== null) return;
-    conflictRefreshTimerRef.current = window.setTimeout(() => {
-      conflictRefreshTimerRef.current = null;
-      void queryClient.invalidateQueries({ queryKey: ['conflicts'] });
-      void queryClient.invalidateQueries({ queryKey: ['global-conflicts'] });
-      void queryClient.invalidateQueries({ queryKey: ['pending-center'] });
-      void queryClient.invalidateQueries({ queryKey: ['system-info'] });
-      void queryClient.invalidateQueries({ queryKey: ['system-stats'] });
-    }, 800);
-  }, [conflictRevision, queryClient]);
+  // Cleanup debounce timers on unmount.
 
   useEffect(() => {
     return () => {
@@ -1629,7 +1635,7 @@ export default function App() {
                           loading={tasksLoading}
                           allTasks={tasks}
                           remotes={remotes}
-                          onRefresh={refreshAll}
+                          onRefresh={refreshTasks}
                           onCreateTask={handleOpenCreateTask}
                           onEditTask={handleOpenEditTask}
                         />

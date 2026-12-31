@@ -5,6 +5,7 @@ import type { RemoteItem, SyncTaskItem } from '../../lib/api';
 import { operationsApi, type PendingItem } from '../../lib/operationsApi';
 import { formatTimestamp } from '../../lib/format';
 import { notify } from '../../lib/notify';
+import { useWSStore } from '../../lib/ws';
 
 const { Text } = Typography;
 
@@ -18,16 +19,20 @@ export default function OperationsCenter({ remotes, tasks, onCancel, onOpen }: {
   const [remoteId, setRemoteId] = useState('');
   const [taskId, setTaskId] = useState('');
   const [tab, setTab] = useState('pending');
+  const wsStatus = useWSStore((s) => s.status);
+  const pollMs = wsStatus === 'connected' ? 60_000 : 15_000;
   const pending = useQuery({
     queryKey: ['pending-center'],
     queryFn: ({ signal }) => operationsApi.getPendingCenter(signal),
-    refetchInterval: 15000,
+    staleTime: 10_000,
+    refetchInterval: pollMs,
   });
   const history = useQuery({
     queryKey: ['notifications', 'history'],
     queryFn: ({ signal }) => operationsApi.getCenterHistory(signal),
     enabled: tab === 'history',
-    refetchInterval: 15000,
+    staleTime: 10_000,
+    refetchInterval: pollMs,
   });
   const read = useMutation({
     mutationFn: operationsApi.markNotificationsRead,

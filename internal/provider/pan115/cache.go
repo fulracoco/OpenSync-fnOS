@@ -115,7 +115,30 @@ func (dc *dirCache) capPathFIDLocked() {
 	if len(dc.pathFID) <= limit {
 		return
 	}
-	dc.pathFID = map[string]string{"": dc.rootFID}
+	// Evict roughly half the entries (deepest paths first) instead of wiping
+	// the entire cache, keeping root and shallow ancestor paths warm.
+	target := limit / 2
+	for k := range dc.pathFID {
+		if len(dc.pathFID) <= target {
+			break
+		}
+		if k == "" || !strings.Contains(k, "/") {
+			continue
+		}
+		delete(dc.pathFID, k)
+	}
+	if len(dc.pathFID) > limit {
+		for k := range dc.pathFID {
+			if len(dc.pathFID) <= target {
+				break
+			}
+			if k == "" {
+				continue
+			}
+			delete(dc.pathFID, k)
+		}
+	}
+	dc.pathFID[""] = dc.rootFID
 }
 
 func (dc *dirCache) getDir(parentFID string) ([]Entry, bool) {
@@ -167,6 +190,9 @@ func (dc *dirCache) setDirLocked(parentFID, dirRel string, entries []Entry) {
 		cleanDir := cleanRelPath(dirRel)
 		dc.pathFID[cleanDir] = parentFID
 		for _, e := range entries {
+			if !e.IsDir {
+				continue
+			}
 			childRel := e.Name
 			if cleanDir != "" {
 				childRel = cleanDir + "/" + e.Name

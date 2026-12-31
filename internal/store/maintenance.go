@@ -542,23 +542,31 @@ func (s *Store) CleanupOldRecords(ctx context.Context, logRetentionDays, maxEntr
 	}
 	logsDeleted += delLogs
 
-	trimLogs, err := s.execChunkedDelete(ctx, "trim transfer_logs", `
-		DELETE FROM transfer_logs
-		WHERE id IN (
-			SELECT id FROM transfer_logs
-			WHERE id NOT IN (
+	// Single-cutoff trim for transfer_logs: find the (created_at, id) boundary once
+	// instead of re-materializing a 100k-row NOT IN subquery on every 5,000-row chunk.
+	var logCutCreated, logCutID int64
+	err = s.readDB.QueryRowContext(ctx, `
+		SELECT created_at, id FROM transfer_logs
+		ORDER BY created_at DESC, id DESC
+		LIMIT 1 OFFSET ?;
+	`, maxEntries-1).Scan(&logCutCreated, &logCutID)
+	if err == nil {
+		trimLogs, err := s.execChunkedDelete(ctx, "trim transfer_logs", `
+			DELETE FROM transfer_logs
+			WHERE id IN (
 				SELECT id FROM transfer_logs
-				ORDER BY created_at DESC, id DESC
+				WHERE (created_at < ? OR (created_at = ? AND id < ?))
+				  AND NOT EXISTS (SELECT 1 FROM sync_runs WHERE id = transfer_logs.run_id AND status = 'running')
 				LIMIT ?
-			)
-			  AND NOT EXISTS (SELECT 1 FROM sync_runs WHERE id = transfer_logs.run_id AND status = 'running')
-			LIMIT ?
-		);
-	`, maxEntries, cleanupChunkSize)
-	if err != nil {
-		return logsDeleted, 0, err
+			);
+		`, logCutCreated, logCutCreated, logCutID, cleanupChunkSize)
+		if err != nil {
+			return logsDeleted, 0, err
+		}
+		logsDeleted += trimLogs
+	} else if !errors.Is(err, sql.ErrNoRows) {
+		return logsDeleted, 0, fmt.Errorf("find transfer_logs trim cutoff: %w", err)
 	}
-	logsDeleted += trimLogs
 
 	delRuns, err := s.execChunkedDelete(ctx, "cleanup old sync_runs", `
 		DELETE FROM sync_runs
@@ -575,42 +583,86 @@ func (s *Store) CleanupOldRecords(ctx context.Context, logRetentionDays, maxEntr
 	}
 	runsDeleted += delRuns
 
-	trimRuns, err := s.execChunkedDelete(ctx, "trim sync_runs", `
-		DELETE FROM sync_runs
-		WHERE id IN (
-			SELECT id FROM sync_runs
-			WHERE status != 'running'
-			  AND `+resumableRunGuardSQL+`
-			  AND id NOT IN (
+	// Single-cutoff trim for sync_runs: find the (started_at, id) boundary once.
+	var runCutStarted int64
+	var runCutID string
+	err = s.readDB.QueryRowContext(ctx, `
+		SELECT started_at, id FROM sync_runs
+		WHERE status != 'running'
+		  AND `+resumableRunGuardSQL+`
+		ORDER BY started_at DESC, id DESC
+		LIMIT 1 OFFSET ?;
+	`, maxEntries-1).Scan(&runCutStarted, &runCutID)
+	if err == nil {
+		trimRuns, err := s.execChunkedDelete(ctx, "trim sync_runs", `
+			DELETE FROM sync_runs
+			WHERE id IN (
 				SELECT id FROM sync_runs
 				WHERE status != 'running'
 				  AND `+resumableRunGuardSQL+`
-				ORDER BY started_at DESC, id DESC
+				  AND (started_at < ? OR (started_at = ? AND id < ?))
 				LIMIT ?
-			  )
-			LIMIT ?
-		);
-	`, maxEntries, cleanupChunkSize)
+			);
+		`, runCutStarted, runCutStarted, runCutID, cleanupChunkSize)
+		if err != nil {
+			return logsDeleted, runsDeleted, err
+		}
+		runsDeleted += trimRuns
+	} else if !errors.Is(err, sql.ErrNoRows) {
+		return logsDeleted, runsDeleted, fmt.Errorf("find sync_runs trim cutoff: %w", err)
+	}
+
+	// Query expired audit_runs once instead of recomputing ROW_NUMBER() on every chunk.
+	auditRows, err := s.readDB.QueryContext(ctx, `
+		SELECT id FROM (
+			SELECT id, status, finished_at, started_at,
+			       ROW_NUMBER() OVER (PARTITION BY task_id ORDER BY started_at DESC, id DESC) AS rn
+			FROM audit_runs
+		)
+		WHERE rn > ?
+		  AND status != 'running'
+		  AND ((finished_at > 0 AND finished_at < ?) OR (finished_at = 0 AND started_at < ?));
+	`, auditRunKeepPerTask, cutoff, cutoff)
 	if err != nil {
+		return logsDeleted, runsDeleted, fmt.Errorf("query old audit_runs: %w", err)
+	}
+	var oldAuditIDs []string
+	for auditRows.Next() {
+		var id string
+		if err := auditRows.Scan(&id); err != nil {
+			_ = auditRows.Close()
+			return logsDeleted, runsDeleted, fmt.Errorf("scan old audit_run id: %w", err)
+		}
+		oldAuditIDs = append(oldAuditIDs, id)
+	}
+	if err := auditRows.Err(); err != nil {
+		_ = auditRows.Close()
 		return logsDeleted, runsDeleted, err
 	}
-	runsDeleted += trimRuns
-
-	if _, err := s.execChunkedDelete(ctx, "cleanup old audit_runs", `
-		DELETE FROM audit_runs
-		WHERE id IN (
-			SELECT id FROM (
-				SELECT id, status, finished_at, started_at,
-				       ROW_NUMBER() OVER (PARTITION BY task_id ORDER BY started_at DESC, id DESC) AS rn
-				FROM audit_runs
-			)
-			WHERE rn > ?
-			  AND status != 'running'
-			  AND ((finished_at > 0 AND finished_at < ?) OR (finished_at = 0 AND started_at < ?))
-			LIMIT ?
-		);
-	`, auditRunKeepPerTask, cutoff, cutoff, cleanupChunkSize); err != nil {
-		return logsDeleted, runsDeleted, err
+	_ = auditRows.Close()
+	for start := 0; start < len(oldAuditIDs); start += cleanupChunkSize {
+		end := min(start+cleanupChunkSize, len(oldAuditIDs))
+		chunk := oldAuditIDs[start:end]
+		tx, err := s.writeDB.BeginTx(ctx, nil)
+		if err != nil {
+			return logsDeleted, runsDeleted, fmt.Errorf("begin cleanup old audit_runs: %w", err)
+		}
+		stmt, err := tx.PrepareContext(ctx, "DELETE FROM audit_runs WHERE id = ?;")
+		if err != nil {
+			_ = tx.Rollback()
+			return logsDeleted, runsDeleted, fmt.Errorf("prepare cleanup old audit_runs: %w", err)
+		}
+		for _, id := range chunk {
+			if _, err := stmt.ExecContext(ctx, id); err != nil {
+				_ = stmt.Close()
+				_ = tx.Rollback()
+				return logsDeleted, runsDeleted, fmt.Errorf("cleanup old audit_run %s: %w", id, err)
+			}
+		}
+		_ = stmt.Close()
+		if err := tx.Commit(); err != nil {
+			return logsDeleted, runsDeleted, fmt.Errorf("commit cleanup old audit_runs: %w", err)
+		}
 	}
 
 	if _, err := s.execChunkedDelete(ctx, "cleanup resolved notification_events", `
@@ -624,6 +676,7 @@ func (s *Store) CleanupOldRecords(ctx context.Context, logRetentionDays, maxEntr
 		return logsDeleted, runsDeleted, err
 	}
 
+	_, _ = s.writeDB.ExecContext(ctx, "PRAGMA optimize;")
 	return logsDeleted, runsDeleted, nil
 }
 

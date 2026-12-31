@@ -676,6 +676,34 @@ WHERE mode IN ('mirror_upload','mirror_download');
 		name:    "task_network_interface",
 		sql:     `ALTER TABLE sync_tasks ADD COLUMN network_interface TEXT NOT NULL DEFAULT '';`,
 	},
+	{
+		version: 38,
+		name:    "perf_optimize_indexes",
+		sql: `
+-- Fix idx_runs_task_rowid: sync_runs.id is TEXT PK, so (task_id, id DESC) could not
+-- satisfy ORDER BY rowid DESC or rowid > ?. SQLite appends rowid automatically to (task_id).
+DROP INDEX IF EXISTS idx_runs_task_rowid;
+CREATE INDEX IF NOT EXISTS idx_runs_task_rowid ON sync_runs(task_id);
+CREATE INDEX IF NOT EXISTS idx_runs_task_terminal
+    ON sync_runs(task_id)
+    WHERE trigger_type <> 'file_retry'
+      AND status IN ('success', 'failed', 'partial', 'circuit_open')
+      AND finished_at > 0;
+CREATE INDEX IF NOT EXISTS idx_runs_task_local_scan
+    ON sync_runs(task_id, started_at DESC)
+    WHERE local_scan_type <> '';
+CREATE INDEX IF NOT EXISTS idx_actions_run_done_moves
+    ON sync_actions(run_id, id)
+    WHERE state = 'done'
+      AND action_type IN ('move_local', 'move_remote')
+      AND target_path <> '';
+CREATE INDEX IF NOT EXISTS idx_tlogs_task_status_id
+    ON transfer_logs(task_id, status, id DESC);
+-- Drop redundant transfer_logs indexes superseded by idx_tlogs_task_id and idx_tlogs_status_id.
+DROP INDEX IF EXISTS idx_tlogs_task_time;
+DROP INDEX IF EXISTS idx_tlogs_status;
+`,
+	},
 }
 
 func migrateTaskLocalPathsUniqueTx(ctx context.Context, tx *sql.Tx) error {
