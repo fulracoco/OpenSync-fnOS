@@ -4,6 +4,31 @@
 
 ---
 
+## [v0.36.0-beta.3] - 2027-01-01
+
+### 性能优化
+
+- **SQLite 存储与查询优化（数据库架构 v38）**：
+  - 修复 `idx_runs_task_rowid` 索引定义（`sync_runs(task_id)` 自动附加 `rowid`），新增 `idx_runs_task_terminal`、`idx_runs_task_local_scan`、`idx_actions_run_done_moves`、`idx_tlogs_task_status_id`，并移除冗余的 `transfer_logs` 索引；
+  - 大内存设备（>2 GB）启用 64–128 MiB `mmap_size`，启动及定期清理后执行 `PRAGMA optimize`，并为 `GetSettings` 增加内存缓存；
+  - `CleanupOldRecords` 改为单次定位截断点 + 索引范围分批删除（替代每批重建 10 万行 `NOT IN` 子查询）；大快照 `SaveLocalSnapshot` 与 `DeleteTask` 改为 5,000 行分批事务，避免长时锁写连接；
+  - 树加载（`LoadBaseline`/`LoadLocalTree`/`LoadRemoteTree`）移除冗余前置 `SELECT COUNT(*)` 改用容量提示缓存；`ListTrashLogs` 改用 SQL `ROW_NUMBER()` 去重；新增 `BatchUpdateSyncActionState` / `BatchCommitActionResults` 批量事务提交接口。
+- **同步引擎与实时监听优化**：
+  - `IgnoreMatcher` 将纯扩展名规则（含分类展开的大小写无关 glob）编译为 $O(1)$ 哈希查找，保持原有优先级与 `!` 取反语义的同时大幅降低扫描过滤 CPU 开销；
+  - `LocalWatcher` 将新建目录 `watchSubtree` 异步派发到后台队列，抑制路径匹配改用已缓存的 `rootDir`/`evalRoot` 前缀替换（零 syscall），防抖复用单个 `time.Timer.Reset`；
+  - `materializeLocalSnapshot` 候选哈希改为有界并发 worker pool；远端 BFS 队列出队置零并及时释放底层数组；
+  - 远端批量删除/移动改为单 SQLite 事务批量提交；通过 `failedAncestors` 将失败路径判定降至 $O(1)$/$O(\text{depth})$；无 WebSocket 客户端连接时 `ProgressTracker` 跳过 `Snapshot()` 构建与排序。
+- **云盘 Provider、通知循环与 API 响应压缩**：
+  - 共享 HTTP 客户端工厂提升连接池上限至 `MaxIdleConns = 128`、`MaxIdleConnsPerHost = 32`；115 网盘 `pathFID` 改为仅缓存目录并在超限时半量淘汰（保留浅层目录）；
+  - 通知循环增加 `ensureNotificationV2` 原子快速路径，空闲时先查待发队列再解密渠道，`daily_summary` 按本地日期去重，未变化的 open alert 跳过重复写库；
+  - 新增 `GzipAPIMiddleware`（`sync.Pool` + `gzip.BestSpeed`），为 `/api/v1/*` 大于 1 KiB 的 JSON 响应自动启用 Gzip 压缩。
+- **React 前端渲染与首屏包体优化**：
+  - 将 `TaskListTab` 实时进度订阅下沉至按 `taskId` 精准订阅的 `TaskActivityCell`，保持 `columns` 引用稳定，消除 1 Hz WebSocket 推送引发的整表重渲染；修复 `OverviewHealthCard` 内联回调破坏 `React.memo` 的问题；
+  - 将 WS 状态失效监听移出根 `App` 组件 state 改用 `useWSStore.subscribe` + trailing debounce，任务操作改用精准 `refreshTasks`，并按 WS 连接状态降频/关闭后台轮询；
+  - 将 `@douyinfe/semi-illustrations` 拆分为异步懒加载 chunk，首屏主入口 `index.js` 体积由 588.5 KB 降至 462.9 KB（-21.3%）。
+
+---
+
 ## [v0.36.0-beta.2] - 2026-12-31
 
 > 本版本基于原版 `v0.35.1`，汇总相对原版的所有新增与调整内容如下：
