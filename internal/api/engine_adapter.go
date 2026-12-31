@@ -270,6 +270,9 @@ func (a *StoreEngineAdapter) OpenTaskBackend(
 }
 
 func (a *StoreEngineAdapter) OpenPreviewBackend(ctx context.Context, spec engine.TaskSpec) (provider.Backend, bool, error) {
+	if spec.NetworkInterface != "" {
+		ctx = provider.WithNetworkInterface(ctx, spec.NetworkInterface)
+	}
 	return a.openTaskBackend(provider.WithoutWopanRefresh(ctx), spec.RemoteID, spec.RemotePath,
 		spec.CompressionEnabled, spec.CompressionMode, spec.CompressionLevel, true)
 }
@@ -291,6 +294,7 @@ func (a *StoreEngineAdapter) openTaskBackend(ctx context.Context, remoteID, remo
 		Driver:                driver,
 		Config:                rem.Config,
 		ProxyURL:              rem.ProxyURL,
+		NetworkInterface:      provider.NetworkInterfaceFromContext(ctx),
 		CryptEnabled:          rem.CryptEnabled,
 		CryptConfig:           rem.CryptConfig,
 		CompressionEnabled:    compressionEnabled,
@@ -452,6 +456,7 @@ func (a *StoreEngineAdapter) buildTaskSpec(ctx context.Context, rt store.TaskRun
 		MassDeleteMinCount:     t.MassDeleteMinCount,
 		DirDeleteMinCount:      t.DirDeleteMinCount,
 		DeleteGuardDisabled:    t.DeleteGuardDisabled,
+		NetworkInterface:       t.NetworkInterface,
 		Enabled:                t.Enabled,
 		Status:                 t.Status,
 		CryptEnabled:           cryptEnabled,

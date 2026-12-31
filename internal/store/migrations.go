@@ -671,6 +671,11 @@ SET remote_cursor = '', cursor_updated_at = 0, last_full_scan_at = 0
 WHERE mode IN ('mirror_upload','mirror_download');
 `,
 	},
+	{
+		version: 37,
+		name:    "task_network_interface",
+		sql:     `ALTER TABLE sync_tasks ADD COLUMN network_interface TEXT NOT NULL DEFAULT '';`,
+	},
 }
 
 func migrateTaskLocalPathsUniqueTx(ctx context.Context, tx *sql.Tx) error {

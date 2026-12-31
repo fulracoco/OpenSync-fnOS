@@ -51,6 +51,7 @@ type RcloneBackend struct {
 	cryptEnabled       bool
 	compressionEnabled bool
 	proxyURL           string
+	networkInterface   string
 	insecureSkipVerify bool
 	pacer              *AdaptivePacer
 	httpPaced          bool
@@ -375,9 +376,22 @@ func unsupportedBatchMoveResults(n int) []BatchMoveResult {
 	return out
 }
 
+func effectiveNetworkInterfaceFromContext(ctx context.Context) string {
+	if iface := NetworkInterfaceFromContext(ctx); iface != "" {
+		return iface
+	}
+	if ctx != nil {
+		if ci := fs.GetConfig(ctx); ci != nil {
+			return strings.TrimSpace(ci.BindInterface)
+		}
+	}
+	return ""
+}
+
 func (b *RcloneBackend) withConfig(ctx context.Context) context.Context {
 	rctx, ci := fs.AddConfig(ctx)
 	ci.HTTPProxy = b.proxyURL
+	ci.BindInterface = b.networkInterface
 	ci.InsecureSkipVerify = b.insecureSkipVerify
 	if b.transportWrapper != nil {
 		ci.HTTPTransportWrapper = b.transportWrapper
@@ -389,6 +403,9 @@ func (b *RcloneBackend) withConfig(ctx context.Context) context.Context {
 func buildRcloneContext(ctx context.Context, proxyURL string, insecureSkipVerify bool) context.Context {
 	rctx, ci := fs.AddConfig(ctx)
 	ci.HTTPProxy = strings.TrimSpace(proxyURL)
+	if iface := effectiveNetworkInterfaceFromContext(ctx); iface != "" {
+		ci.BindInterface = iface
+	}
 	ci.InsecureSkipVerify = insecureSkipVerify
 	return rctx
 }

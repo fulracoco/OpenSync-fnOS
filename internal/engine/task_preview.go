@@ -95,6 +95,9 @@ func (s *Scheduler) previewDiff(ctx context.Context, spec TaskSpec) (DryRunResul
 	if _, err := VerifyLocalRoot(ctx, s.store, spec.ID, spec.localRootBinding(), root); err != nil {
 		return fail(err)
 	}
+	if spec.NetworkInterface != "" {
+		ctx = provider.WithNetworkInterface(ctx, spec.NetworkInterface)
+	}
 	var backend provider.Backend
 	var crypt bool
 	if opener, ok := s.opener.(interface {

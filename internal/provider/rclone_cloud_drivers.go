@@ -471,7 +471,7 @@ func resolveRcloneHTTPClient(ctx context.Context, m configmap.Mapper, timeout ti
 		proxyURL = ci.HTTPProxy
 	}
 	insecure := parseBoolFlag(insecureStr) || (ci != nil && ci.InsecureSkipVerify)
-	client, err := NewHTTPClient(proxyURL, insecure, timeout)
+	client, err := NewHTTPClientForContext(ctx, proxyURL, insecure, timeout)
 	if err != nil {
 		return "", false, nil, err
 	}

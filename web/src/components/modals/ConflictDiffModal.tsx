@@ -652,7 +652,7 @@ export default function ConflictDiffModal({
                   </Tag>
                 )}
                 <Text type="secondary" size="small" className="cs-mono" style={{ wordBreak: 'break-all' }}>
-                  源目录：{taskPath}
+                  本地目录：{taskPath}
                 </Text>
               </Space>
               <Text type="tertiary" size="small" className="cs-mono">

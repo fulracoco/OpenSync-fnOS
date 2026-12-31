@@ -85,6 +85,7 @@ type TaskSpec struct {
 	MassDeleteMinCount  int            `json:"mass_delete_min_count"`
 	DirDeleteMinCount   int            `json:"dir_delete_min_count"`
 	DeleteGuardDisabled bool           `json:"delete_guard_disabled"`
+	NetworkInterface    string         `json:"network_interface"`
 	Enabled             bool           `json:"enabled"`
 	Status              string         `json:"status"`
 	CryptEnabled        bool           `json:"crypt_enabled"`

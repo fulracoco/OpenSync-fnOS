@@ -2411,6 +2411,9 @@ func (s *Scheduler) executeTaskRun(
 	rootDev, rootIno := rootID.Dev, rootID.Ino
 	spec.LocalRootDev = rootDev
 
+	if spec.NetworkInterface != "" {
+		runCtx = provider.WithNetworkInterface(runCtx, spec.NetworkInterface)
+	}
 	var (
 		backend      provider.Backend
 		cryptEnabled bool

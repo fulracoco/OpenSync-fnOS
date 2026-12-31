@@ -280,7 +280,7 @@ func newPan123Fs(ctx context.Context, name, root string, m configmap.Mapper) (fs
 		}
 	}
 
-	httpClient, err := NewHTTPClient(proxyURL, insecure, 60*time.Second)
+	httpClient, err := NewHTTPClientForContext(ctx, proxyURL, insecure, 60*time.Second)
 	if err != nil {
 		return nil, fmt.Errorf("configure pan123 http client: %w", err)
 	}

@@ -1506,6 +1506,11 @@ func (s *Server) handleCreateTask(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "INVALID_MODE", "不支持的同步模式")
 		return
 	}
+	req.NetworkInterface = strings.TrimSpace(req.NetworkInterface)
+	if err := provider.ValidateNetworkInterfaceName(req.NetworkInterface); err != nil {
+		writeError(w, http.StatusBadRequest, "INVALID_NETWORK_INTERFACE", err.Error())
+		return
+	}
 	priority, err := store.NormalizeTaskPriority(req.Priority)
 	if err != nil {
 		writeError(w, http.StatusBadRequest, "INVALID_PRIORITY", err.Error())

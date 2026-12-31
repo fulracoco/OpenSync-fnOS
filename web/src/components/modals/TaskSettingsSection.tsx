@@ -24,6 +24,7 @@ import {
   type SyncModeKey,
 } from '../../lib/format';
 import MirrorModeNotice from '../MirrorModeNotice';
+import NetworkInterfaceSelect from '../NetworkInterfaceSelect';
 import { CapabilityRecommendations } from '../ProviderCapabilities';
 import { BACKUP_POLICY, TaskPolicyExamples } from '../TaskCreationOptions';
 
@@ -60,6 +61,7 @@ export interface TaskSettingsSectionProps {
   compressionLevel: number;
   normalizeNFC: boolean;
   deleteGuardDisabled: boolean;
+  networkInterface: string;
   massDeletePct: number;
   massDeleteMinCount: number;
   dirDeleteMinCount: number;
@@ -83,6 +85,7 @@ export interface TaskSettingsSectionProps {
   onCompressionLevelChange: (level: number) => void;
   onNormalizeNFCChange: (checked: boolean) => void;
   onDeleteGuardDisabledChange: (disabled: boolean) => void;
+  onNetworkInterfaceChange: (iface: string) => void;
   onMassDeletePctChange: (pct: number) => void;
   onMassDeleteMinCountChange: (count: number) => void;
   onDirDeleteMinCountChange: (count: number) => void;
@@ -119,6 +122,7 @@ const TaskSettingsSection = memo(function TaskSettingsSection({
   compressionLevel,
   normalizeNFC,
   deleteGuardDisabled,
+  networkInterface,
   massDeletePct,
   massDeleteMinCount,
   dirDeleteMinCount,
@@ -142,6 +146,7 @@ const TaskSettingsSection = memo(function TaskSettingsSection({
   onCompressionLevelChange,
   onNormalizeNFCChange,
   onDeleteGuardDisabledChange,
+  onNetworkInterfaceChange,
   onMassDeletePctChange,
   onMassDeleteMinCountChange,
   onDirDeleteMinCountChange,
@@ -529,6 +534,16 @@ const TaskSettingsSection = memo(function TaskSettingsSection({
         <Text size="small" type="tertiary">
           将 macOS 等系统产生的 NFD 分解字符路径规范化为 NFC 逻辑路径用于比对、去重与新文件写入，同时保留现有本地/远端原始路径的读写兼容；若同目录同时存在仅 NFC/NFD 编码不同的同名文件将报错拦截。
         </Text>
+      </div>
+
+      <div className="cs-field">
+        <div className="cs-field-header">
+          <label className="cs-field-label">指定出口网卡</label>
+          <Text size="small" type="tertiary">
+            {networkInterface ? `强制经由 ${networkInterface}` : '跟随系统默认路由'}
+          </Text>
+        </div>
+        <NetworkInterfaceSelect value={networkInterface} onChange={onNetworkInterfaceChange} />
       </div>
 
       <div className="cs-field">

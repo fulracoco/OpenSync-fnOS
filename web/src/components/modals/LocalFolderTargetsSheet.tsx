@@ -99,7 +99,7 @@ export default function LocalFolderTargetsSheet({
             type="info"
             bordered
             closeIcon={null}
-            description="同一本地目录的仅上传目标可复用文件哈希。过滤规则一致且目录监听完整时，首次同步及后续完整本地扫描可共用已完成的目录扫描（强制全量重扫除外）；应用重启后的短期复用会自动补一次全量校验。本地变更或监听重建后会自动重新扫描。各目标独立上传并记录错误。"
+            description="同一本地目录支持多个「仅上传/镜像上传」目标共用，或搭配最多一个「仅下载/镜像下载」目标；下载写入的新文件会自动触发同目录上传任务同步。过滤规则一致且目录监听完整时，上传目标可复用文件哈希与本地目录扫描；各目标独立同步并记录错误。"
           />
           {targets.map((task) => {
             const remote = remoteById.get(task.remote_id);

@@ -56,7 +56,7 @@ const MAX_AUTO_EXPAND_ROOTS = 12;
 const AUTO_EXPAND_CONCURRENCY = 3;
 
 const CREATE_STEPS = [
-  { key: 'folder', title: '选择文件夹', hint: '选择本地源目录、远端路径与子目录范围' },
+  { key: 'folder', title: '选择文件夹', hint: '选择本地目录、远端路径与子目录范围' },
   { key: 'settings', title: '任务设置', hint: '配置同步方向、冲突策略与保护参数' },
   { key: 'filter', title: '文件过滤', hint: '按需配置文件大小范围、类型排除或自定义规则' },
   { key: 'precheck', title: '路径预检', hint: '检查文件名是否符合当前云盘的命名规则' },
@@ -222,6 +222,7 @@ export default function TaskEditModal({
   // Tab 1: Folder & selective sync
   const [localPath, setLocalPath] = useState<string>('');
   const [remotePath, setRemotePath] = useState<string>('/');
+  const [treeSourceOverride, setTreeSourceOverride] = useState<'local' | 'remote' | null>(null);
   const [excludePersonalVault, setExcludePersonalVault] = useState(true);
   const [excludedFolders, setExcludedFolders] = useState<string[]>([]);
   const [subdirTree, setSubdirTree] = useState<SubdirNode[]>([]);
@@ -232,6 +233,8 @@ export default function TaskEditModal({
   const treeAbortRef = useRef<AbortController | null>(null);
   const localPathRef = useRef(localPath);
   localPathRef.current = localPath;
+  const remotePathRef = useRef(remotePath);
+  remotePathRef.current = remotePath;
   const subdirTreeRef = useRef(subdirTree);
   subdirTreeRef.current = subdirTree;
 
@@ -267,6 +270,7 @@ export default function TaskEditModal({
   const [massDeleteMinCount, setMassDeleteMinCount] = useState<number>(50);
   const [dirDeleteMinCount, setDirDeleteMinCount] = useState<number>(10);
   const [deleteGuardDisabled, setDeleteGuardDisabled] = useState<boolean>(false);
+  const [networkInterface, setNetworkInterface] = useState<string>('');
   const [enabled, setEnabled] = useState<boolean>(true);
 
   const mirrorMode = isMirrorMode(mode);
@@ -300,6 +304,7 @@ export default function TaskEditModal({
     setSelectedTemplate('');
     setExcludePersonalVault(true);
     setPickerMode(null);
+    setTreeSourceOverride(null);
     setExpandedTreeKeys([]);
 
     if (task) {
@@ -342,6 +347,7 @@ export default function TaskEditModal({
         task.dir_delete_min_count && task.dir_delete_min_count > 0 ? task.dir_delete_min_count : 10,
       );
       setDeleteGuardDisabled(Boolean(task.delete_guard_disabled));
+      setNetworkInterface((task.network_interface ?? '').trim());
       setEnabled(task.enabled ?? true);
     } else {
       setLocalPath('');
@@ -377,6 +383,7 @@ export default function TaskEditModal({
       setMassDeleteMinCount(50);
       setDirDeleteMinCount(10);
       setDeleteGuardDisabled(false);
+      setNetworkInterface('');
       setEnabled(true);
     }
   }, [visible, task, driverConcurrency]);
@@ -425,12 +432,27 @@ export default function TaskEditModal({
     [],
   );
 
+  const defaultTreeSource: 'local' | 'remote' =
+    mode === 'download_only' || mode === 'mirror_download' ? 'remote' : 'local';
+  const treeSource: 'local' | 'remote' =
+    treeSourceOverride === 'remote' && !targetRemoteId
+      ? 'local'
+      : (treeSourceOverride ?? (defaultTreeSource === 'remote' && targetRemoteId ? 'remote' : 'local'));
+  const treeSourceRef = useRef(treeSource);
+  treeSourceRef.current = treeSource;
+
+  const normalizeRemoteBrowseRoot = (raw: string): string => {
+    const trimmed = raw.trim().replace(/\/+$/, '');
+    if (!trimmed || trimmed === '/') return '/';
+    return trimmed.startsWith('/') ? trimmed : `/${trimmed}`;
+  };
+
   const loadRootSubdirs = useCallback(
-    async (targetPath: string) => {
+    async (source: 'local' | 'remote', targetPath: string) => {
       const requestSeq = ++treeRequestSeq.current;
       treeAbortRef.current?.abort();
-      const clean = targetPath.trim();
-      if (!clean) {
+      const clean = source === 'remote' ? normalizeRemoteBrowseRoot(targetPath) : targetPath.trim();
+      if (!clean || (source === 'remote' && !targetRemoteId)) {
         treeAbortRef.current = null;
         setSubdirTree([]);
         setTreeError('');
@@ -442,39 +464,73 @@ export default function TaskEditModal({
       setTreeLoading(true);
       setTreeError('');
       try {
-        const res = await api.listFolders(clean, controller.signal);
-        if (controller.signal.aborted || requestSeq !== treeRequestSeq.current) return;
-        const entries = res.entries ?? [];
-        const nodes: SubdirNode[] = entries.map((entry) => ({
-          relPath: normalizeRelFolder(clean, entry.path, entry.name),
-          fullPath: entry.path,
-          name: entry.name,
-          depth: 0,
-          loaded: false,
-        }));
-        setSubdirTree(nodes);
-        if (!isEditing) {
-          void autoExpandRootSubdirs(nodes, clean, requestSeq, controller.signal);
+        if (source === 'remote') {
+          const res = await api.browseRemote(
+            targetRemoteId!,
+            clean,
+            controller.signal,
+            networkInterface,
+          );
+          if (controller.signal.aborted || requestSeq !== treeRequestSeq.current) return;
+          const dirs = (res.entries ?? [])
+            .filter((entry) => entry.is_dir)
+            .sort((a, b) => a.name.localeCompare(b.name));
+          const nodes: SubdirNode[] = dirs.map((entry) => {
+            const fullPath = entry.rel_path
+              ? normalizeRemoteBrowseRoot(entry.rel_path)
+              : clean === '/'
+                ? `/${entry.name}`
+                : `${clean}/${entry.name}`;
+            return {
+              relPath: entry.name,
+              fullPath,
+              name: entry.name,
+              depth: 0,
+              loaded: false,
+            };
+          });
+          setSubdirTree(nodes);
+        } else {
+          const res = await api.listFolders(clean, controller.signal);
+          if (controller.signal.aborted || requestSeq !== treeRequestSeq.current) return;
+          const entries = res.entries ?? [];
+          const nodes: SubdirNode[] = entries.map((entry) => ({
+            relPath: normalizeRelFolder(clean, entry.path, entry.name),
+            fullPath: entry.path,
+            name: entry.name,
+            depth: 0,
+            loaded: false,
+          }));
+          setSubdirTree(nodes);
+          if (!isEditing) {
+            void autoExpandRootSubdirs(nodes, clean, requestSeq, controller.signal);
+          }
         }
       } catch (err) {
         if (controller.signal.aborted || requestSeq !== treeRequestSeq.current) return;
         setSubdirTree([]);
-        setTreeError(err instanceof Error ? err.message : '读取子目录失败');
+        setTreeError(
+          err instanceof Error
+            ? err.message
+            : source === 'remote'
+              ? '读取远端目录失败'
+              : '读取子目录失败',
+        );
       } finally {
         if (!controller.signal.aborted && requestSeq === treeRequestSeq.current) {
           setTreeLoading(false);
         }
       }
     },
-    [autoExpandRootSubdirs, isEditing],
+    [autoExpandRootSubdirs, isEditing, targetRemoteId, networkInterface],
   );
 
   useEffect(() => {
     if (!visible) return;
     treeRequestSeq.current += 1;
     treeAbortRef.current?.abort();
-    const clean = localPath.trim();
-    if (!clean) {
+    const activePath = treeSource === 'remote' ? remotePath.trim() : localPath.trim();
+    if (!activePath || (treeSource === 'remote' && !targetRemoteId)) {
       setSubdirTree([]);
       setTreeError('');
       setTreeLoading(false);
@@ -485,54 +541,79 @@ export default function TaskEditModal({
     setTreeLoading(true);
     setExpandedTreeKeys([]);
     const timer = window.setTimeout(() => {
-      void loadRootSubdirs(clean);
+      void loadRootSubdirs(treeSource, activePath);
     }, 250);
     return () => {
       window.clearTimeout(timer);
       treeAbortRef.current?.abort();
     };
-  }, [visible, localPath, loadRootSubdirs]);
+  }, [visible, treeSource, localPath, remotePath, targetRemoteId, loadRootSubdirs]);
 
   const handleLoadTreeNode = useCallback(async (treeNode?: TreeNodeData): Promise<void> => {
     if (!treeNode || !treeNode.key) return;
     const relKey = String(treeNode.key);
     const requestSeq = treeRequestSeq.current;
-    const rootAtRequest = localPathRef.current.trim();
+    const sourceAtRequest = treeSourceRef.current;
+    const rootAtRequest =
+      sourceAtRequest === 'remote' ? remotePathRef.current.trim() : localPathRef.current.trim();
     const target = findSubdirNode(subdirTreeRef.current, relKey);
     if (!target || target.loaded || target.depth >= 1) return;
     const signal = treeAbortRef.current?.signal;
+    const isStale = () =>
+      Boolean(signal?.aborted) ||
+      requestSeq !== treeRequestSeq.current ||
+      sourceAtRequest !== treeSourceRef.current ||
+      rootAtRequest !==
+        (sourceAtRequest === 'remote' ? remotePathRef.current.trim() : localPathRef.current.trim());
     try {
-      const res = await api.listFolders(target.fullPath, signal);
-      if (
-        signal?.aborted ||
-        requestSeq !== treeRequestSeq.current ||
-        rootAtRequest !== localPathRef.current.trim()
-      ) {
-        return;
+      let children: SubdirNode[] = [];
+      if (sourceAtRequest === 'remote') {
+        if (!targetRemoteId) return;
+        const res = await api.browseRemote(
+          targetRemoteId,
+          target.fullPath,
+          signal,
+          networkInterface,
+        );
+        if (isStale()) return;
+        children = (res.entries ?? [])
+          .filter((entry) => entry.is_dir)
+          .sort((a, b) => a.name.localeCompare(b.name))
+          .map((entry) => {
+            const fullPath = entry.rel_path
+              ? normalizeRemoteBrowseRoot(entry.rel_path)
+              : target.fullPath === '/'
+                ? `/${entry.name}`
+                : `${target.fullPath}/${entry.name}`;
+            return {
+              relPath: `${target.relPath}/${entry.name}`,
+              fullPath,
+              name: entry.name,
+              depth: target.depth + 1,
+              loaded: true,
+            };
+          });
+      } else {
+        const res = await api.listFolders(target.fullPath, signal);
+        if (isStale()) return;
+        children = (res.entries ?? []).map((entry) => ({
+          relPath: normalizeRelFolder(
+            localPathRef.current.trim(),
+            entry.path,
+            `${target.relPath}/${entry.name}`,
+          ),
+          fullPath: entry.path,
+          name: entry.name,
+          depth: target.depth + 1,
+          loaded: true,
+        }));
       }
-      const children: SubdirNode[] = (res.entries ?? []).map((entry) => ({
-        relPath: normalizeRelFolder(
-          localPathRef.current.trim(),
-          entry.path,
-          `${target.relPath}/${entry.name}`,
-        ),
-        fullPath: entry.path,
-        name: entry.name,
-        depth: target.depth + 1,
-        loaded: true,
-      }));
       setSubdirTree((prev) => updateNodeChildren(prev, relKey, children));
     } catch {
-      if (
-        signal?.aborted ||
-        requestSeq !== treeRequestSeq.current ||
-        rootAtRequest !== localPathRef.current.trim()
-      ) {
-        return;
-      }
+      if (isStale()) return;
       setSubdirTree((prev) => updateNodeChildren(prev, relKey, []));
     }
-  }, []);
+  }, [targetRemoteId, networkInterface]);
 
   const loadedRelPathSet = useMemo(() => {
     const set = new Set<string>();
@@ -600,8 +681,14 @@ export default function TaskEditModal({
 
   const localPathConflict = useMemo(
     () =>
-      findLocalPathConflict(localPath, allTasks, targetRemoteId, isEditing ? task?.id : undefined),
-    [localPath, allTasks, targetRemoteId, isEditing, task?.id],
+      findLocalPathConflict(
+        localPath,
+        allTasks,
+        targetRemoteId,
+        isEditing ? task?.id : undefined,
+        mode,
+      ),
+    [localPath, allTasks, targetRemoteId, isEditing, task?.id, mode],
   );
 
   const minFileSizeBytes = useMemo(
@@ -760,7 +847,7 @@ export default function TaskEditModal({
     const trimmedLocal = localPath.trim();
     const trimmedRemote = remotePath.trim();
     if (!trimmedLocal) {
-      notify.warning('请选择或填写本地源目录');
+      notify.warning('请选择或填写本地目录');
       return false;
     }
     if (localPathConflict) {
@@ -864,6 +951,7 @@ export default function TaskEditModal({
       mass_delete_min_count: Math.max(1, Math.round(massDeleteMinCount) || 50),
       dir_delete_min_count: Math.max(1, Math.round(dirDeleteMinCount) || 10),
       delete_guard_disabled: deleteGuardDisabled,
+      network_interface: networkInterface.trim(),
     };
 
     setSaving(true);
@@ -895,7 +983,8 @@ export default function TaskEditModal({
   );
 
   const handleReloadTree = useCallback(() => {
-    void loadRootSubdirs(localPathRef.current);
+    const src = treeSourceRef.current;
+    void loadRootSubdirs(src, src === 'remote' ? remotePathRef.current : localPathRef.current);
   }, [loadRootSubdirs]);
 
   const handleRemoveOrphanedFolder = useCallback((folder: string) => {
@@ -934,12 +1023,15 @@ export default function TaskEditModal({
       allTasks={allTasks}
       localPath={localPath}
       remotePath={remotePath}
+      networkInterface={networkInterface}
       localPathConflict={localPathConflict}
       vaultFilterAvailable={vaultFilter.available}
       vaultFilterUnknown={vaultFilter.unknown}
       excludePersonalVault={excludePersonalVault}
       excludedFolders={excludedFolders}
       orphanedExcludedFolders={orphanedExcludedFolders}
+      treeSource={treeSource}
+      canBrowseRemoteTree={Boolean(targetRemoteId && remotePath.trim())}
       treeLoading={treeLoading}
       treeError={treeError}
       semiTreeData={semiTreeData}
@@ -947,6 +1039,7 @@ export default function TaskEditModal({
       expandedTreeKeys={expandedTreeKeys}
       onLocalPathChange={handleLocalPathChange}
       onRemotePathChange={setRemotePath}
+      onTreeSourceChange={setTreeSourceOverride}
       onOpenPicker={setPickerMode}
       onExcludePersonalVaultChange={setExcludePersonalVault}
       onReloadTree={handleReloadTree}
@@ -1013,6 +1106,7 @@ export default function TaskEditModal({
       compressionLevel={compressionLevel}
       normalizeNFC={normalizeNFC}
       deleteGuardDisabled={deleteGuardDisabled}
+      networkInterface={networkInterface}
       massDeletePct={massDeletePct}
       massDeleteMinCount={massDeleteMinCount}
       dirDeleteMinCount={dirDeleteMinCount}
@@ -1036,6 +1130,7 @@ export default function TaskEditModal({
       onCompressionLevelChange={setCompressionLevel}
       onNormalizeNFCChange={setNormalizeNFC}
       onDeleteGuardDisabledChange={setDeleteGuardDisabled}
+      onNetworkInterfaceChange={setNetworkInterface}
       onMassDeletePctChange={setMassDeletePct}
       onMassDeleteMinCountChange={setMassDeleteMinCount}
       onDirDeleteMinCountChange={setDirDeleteMinCount}
@@ -1245,6 +1340,8 @@ export default function TaskEditModal({
           title={pickerMode === 'remote' ? '选择云端远端目录' : '选择本地 NAS 授权目录'}
           existingTasks={allTasks}
           excludeTaskId={isEditing ? task?.id : undefined}
+          candidateMode={mode}
+          networkInterface={networkInterface}
           onCancel={() => setPickerMode(null)}
           onSelect={(picked) => {
             if (pickerMode === 'remote') {

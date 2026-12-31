@@ -52,6 +52,7 @@ func (s *Server) RegisterPhase3Routes(mux *http.ServeMux) {
 	mux.HandleFunc("GET /api/v1/logs/search", s.handleSearchLogs)
 	mux.HandleFunc("POST /api/v1/history/clear", s.handleClearHistory)
 	mux.HandleFunc("GET /api/v1/system/stats", s.handleSystemStats)
+	mux.HandleFunc("GET /api/v1/system/network-interfaces", s.handleListNetworkInterfaces)
 	mux.HandleFunc("GET /api/v1/system/diagnostics", s.handleDiagnosticsExport)
 	mux.HandleFunc("POST /api/v1/system/maintenance/cleanup", s.handleMaintenanceCleanup)
 }
@@ -91,6 +92,7 @@ func (s *Server) handleUpdateTask(w http.ResponseWriter, r *http.Request) {
 		MassDeleteMinCount  *int      `json:"mass_delete_min_count"`
 		DirDeleteMinCount   *int      `json:"dir_delete_min_count"`
 		DeleteGuardDisabled *bool     `json:"delete_guard_disabled"`
+		NetworkInterface    *string   `json:"network_interface"`
 		CompressionEnabled  *bool     `json:"compression_enabled"`
 		CompressionMode     *string   `json:"compression_mode"`
 		CompressionLevel    *int      `json:"compression_level"`
@@ -288,6 +290,14 @@ func (s *Server) handleUpdateTask(w http.ResponseWriter, r *http.Request) {
 	}
 	if req.DeleteGuardDisabled != nil {
 		existing.DeleteGuardDisabled = *req.DeleteGuardDisabled
+	}
+	if req.NetworkInterface != nil {
+		iface := strings.TrimSpace(*req.NetworkInterface)
+		if err := provider.ValidateNetworkInterfaceName(iface); err != nil {
+			writeError(w, http.StatusBadRequest, "INVALID_NETWORK_INTERFACE", err.Error())
+			return
+		}
+		existing.NetworkInterface = iface
 	}
 	if req.CompressionEnabled != nil {
 		existing.CompressionEnabled = *req.CompressionEnabled
@@ -849,4 +859,15 @@ func readAppLogTail(maxBytes int64) string {
 		return fmt.Sprintf("(app.log read failed: %v)\n", err)
 	}
 	return string(data)
+}
+
+func (s *Server) handleListNetworkInterfaces(w http.ResponseWriter, r *http.Request) {
+	ifaces, err := provider.ListNetworkInterfaces()
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "NETWORK_INTERFACES_LIST_FAILED", err.Error())
+		return
+	}
+	writeData(w, http.StatusOK, map[string]any{
+		"interfaces": ifaces,
+	})
 }

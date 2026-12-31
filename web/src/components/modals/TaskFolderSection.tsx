@@ -7,6 +7,8 @@ import {
   Col,
   Input,
   InputGroup,
+  Radio,
+  RadioGroup,
   Row,
   Space,
   Tag,
@@ -36,12 +38,15 @@ export interface TaskFolderSectionProps {
   allTasks: SyncTaskItem[];
   localPath: string;
   remotePath: string;
+  networkInterface?: string;
   localPathConflict: LocalPathConflict | null;
   vaultFilterAvailable: boolean;
   vaultFilterUnknown: boolean;
   excludePersonalVault: boolean;
   excludedFolders: string[];
   orphanedExcludedFolders: string[];
+  treeSource: 'local' | 'remote';
+  canBrowseRemoteTree: boolean;
   treeLoading: boolean;
   treeError: string;
   semiTreeData: TreeNodeData[];
@@ -49,6 +54,7 @@ export interface TaskFolderSectionProps {
   expandedTreeKeys: string[];
   onLocalPathChange: (nextPath: string) => void;
   onRemotePathChange: (nextPath: string) => void;
+  onTreeSourceChange: (source: 'local' | 'remote') => void;
   onOpenPicker: (mode: 'local' | 'remote') => void;
   onExcludePersonalVaultChange: (checked: boolean) => void;
   onReloadTree: () => void;
@@ -67,12 +73,15 @@ const TaskFolderSection = memo(function TaskFolderSection({
   allTasks,
   localPath,
   remotePath,
+  networkInterface,
   localPathConflict,
   vaultFilterAvailable,
   vaultFilterUnknown,
   excludePersonalVault,
   excludedFolders,
   orphanedExcludedFolders,
+  treeSource,
+  canBrowseRemoteTree,
   treeLoading,
   treeError,
   semiTreeData,
@@ -80,6 +89,7 @@ const TaskFolderSection = memo(function TaskFolderSection({
   expandedTreeKeys,
   onLocalPathChange,
   onRemotePathChange,
+  onTreeSourceChange,
   onOpenPicker,
   onExcludePersonalVaultChange,
   onReloadTree,
@@ -89,6 +99,12 @@ const TaskFolderSection = memo(function TaskFolderSection({
   onRemoveOrphanedFolder,
 }: TaskFolderSectionProps) {
   const hasSelectedLocalPath = Boolean(localPath.trim());
+  const hasSelectedRemotePath = Boolean(remotePath.trim());
+  const showSelectiveSync = treeSource === 'remote' ? hasSelectedRemotePath && canBrowseRemoteTree : hasSelectedLocalPath;
+  const isDownloadMode = mode === 'download_only' || mode === 'mirror_download';
+  const isUploadMode = mode === 'upload_only' || mode === 'mirror_upload';
+  const localLabelPrefix = isDownloadMode ? '目标目录' : isUploadMode ? '源目录' : '本地目录';
+  const remoteLabelPrefix = isDownloadMode ? '源目录' : isUploadMode ? '目标目录' : '远端目录';
 
   return (
     <>
@@ -96,7 +112,7 @@ const TaskFolderSection = memo(function TaskFolderSection({
         <Col xs={24} sm={12}>
           <div className="cs-field">
             <label className="cs-field-label">
-              {mode === 'mirror_download' ? '目标目录' : '源目录'}（本地 NAS 授权目录）*
+              {localLabelPrefix}（本地 NAS 授权目录）*
             </label>
             {isEditing ? (
               <InputGroup style={{ display: 'flex', width: '100%' }}>
@@ -128,6 +144,7 @@ const TaskFolderSection = memo(function TaskFolderSection({
                   initialPath={localPath}
                   existingTasks={allTasks}
                   excludeTaskId={excludeTaskId}
+                  candidateMode={mode}
                   onSelect={onLocalPathChange}
                 />
               </>
@@ -138,8 +155,7 @@ const TaskFolderSection = memo(function TaskFolderSection({
         <Col xs={24} sm={12}>
           <div className="cs-field">
             <label className="cs-field-label">
-              {mode === 'mirror_upload' ? '目标目录' : mode === 'mirror_download' ? '源目录' : '远端路径'}（
-              {remote?.name ?? '云盘'}）*
+              {remoteLabelPrefix}（{remote?.name ?? '云盘'}）*
             </label>
             {isEditing ? (
               <InputGroup style={{ display: 'flex', width: '100%' }}>
@@ -176,6 +192,7 @@ const TaskFolderSection = memo(function TaskFolderSection({
                   initialPath={remotePath}
                   existingTasks={allTasks}
                   excludeTaskId={excludeTaskId}
+                  networkInterface={networkInterface}
                   onSelect={onRemotePathChange}
                 />
               </>
@@ -207,7 +224,7 @@ const TaskFolderSection = memo(function TaskFolderSection({
       )}
 
       {/* Selective Sync Subdirectory Tree */}
-      {hasSelectedLocalPath && (
+      {showSelectiveSync && (
         <div>
           <div
             style={{
@@ -219,7 +236,23 @@ const TaskFolderSection = memo(function TaskFolderSection({
               flexWrap: 'wrap',
             }}
           >
-            <label className="cs-field-label">选择性同步（勾选需要同步的子目录）</label>
+            <Space spacing={8} wrap>
+              <label className="cs-field-label">
+                选择性同步（勾选需要同步的{treeSource === 'remote' ? '远端' : '本地'}子目录）
+              </label>
+              {canBrowseRemoteTree && hasSelectedLocalPath && (
+                <RadioGroup
+                  type="button"
+                  buttonSize="small"
+                  value={treeSource}
+                  onChange={(e) => onTreeSourceChange(e.target.value as 'local' | 'remote')}
+                  aria-label="选择性同步目录来源"
+                >
+                  <Radio value="local">本地目录</Radio>
+                  <Radio value="remote">远端目录</Radio>
+                </RadioGroup>
+              )}
+            </Space>
             <Space spacing={6}>
               <Tag size="small" color="grey" type="light">
                 已排除 {excludedFolders.length} 个子目录
@@ -269,7 +302,7 @@ const TaskFolderSection = memo(function TaskFolderSection({
                 variant="noContent"
                 layout="horizontal"
                 compact
-                title="当前本地目录下无子文件夹"
+                title={treeSource === 'remote' ? '当前远端目录下无子文件夹' : '当前本地目录下无子文件夹'}
                 description="将同步该目录内的全部文件"
               />
             ) : (

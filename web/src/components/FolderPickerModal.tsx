@@ -62,6 +62,8 @@ export interface FolderPickerModalProps {
   title?: string;
   existingTasks?: SyncTaskItem[];
   excludeTaskId?: string;
+  candidateMode?: string;
+  networkInterface?: string;
   onCancel?: () => void;
   onSelect: (path: string) => void;
 }
@@ -148,6 +150,8 @@ export default function FolderPickerModal({
   title,
   existingTasks,
   excludeTaskId,
+  candidateMode,
+  networkInterface,
   onCancel,
   onSelect,
 }: FolderPickerModalProps) {
@@ -221,8 +225,8 @@ export default function FolderPickerModal({
     error: remoteError,
     refetch: refetchRemote,
   } = useQuery({
-    queryKey: ['remote-browse', remoteId ?? '', browsePath],
-    queryFn: ({ signal }) => api.browseRemote(remoteId!, browsePath, signal),
+    queryKey: ['remote-browse', remoteId ?? '', browsePath, networkInterface ?? ''],
+    queryFn: ({ signal }) => api.browseRemote(remoteId!, browsePath, signal, networkInterface),
     enabled: visible && mode === 'remote' && Boolean(remoteId),
     staleTime: 30_000,
     retry: false,
@@ -246,11 +250,12 @@ export default function FolderPickerModal({
         existingTasks,
         remoteId,
         excludeTaskId,
+        candidateMode,
       );
       if (conflict) map.set(entry.path, conflict);
     }
     return map;
-  }, [mode, localEntries, existingTasks, remoteId, excludeTaskId]);
+  }, [mode, localEntries, existingTasks, remoteId, excludeTaskId, candidateMode]);
 
   const isAtRoot =
     mode === 'local' ? browsePath === '' : browsePath.replace(/^\/+|\/+$/g, '') === '';
@@ -296,8 +301,8 @@ export default function FolderPickerModal({
 
   const selectedLocalConflict = useMemo(() => {
     if (mode !== 'local' || !selectedPath.trim()) return null;
-    return findLocalPathConflict(selectedPath, existingTasks, remoteId, excludeTaskId);
-  }, [mode, selectedPath, existingTasks, remoteId, excludeTaskId]);
+    return findLocalPathConflict(selectedPath, existingTasks, remoteId, excludeTaskId, candidateMode);
+  }, [mode, selectedPath, existingTasks, remoteId, excludeTaskId, candidateMode]);
 
   const commitSelection = (nextPath: string) => {
     setSelectedPath(nextPath);
@@ -353,7 +358,13 @@ export default function FolderPickerModal({
         notify.warning('请先选择一个本地授权目录');
         return;
       }
-      const conflict = findLocalPathConflict(trimmed, existingTasks, remoteId, excludeTaskId);
+      const conflict = findLocalPathConflict(
+        trimmed,
+        existingTasks,
+        remoteId,
+        excludeTaskId,
+        candidateMode,
+      );
       if (conflict) {
         notify.warning(formatLocalPathConflictMessage(conflict, trimmed));
         return;
@@ -495,7 +506,7 @@ export default function FolderPickerModal({
           <div className="cs-field">
             <div className="cs-field-header">
               <label className="cs-field-label">
-                {mode === 'local' ? '已选本地路径' : '目标远端路径（支持手动输入新目录）'}
+                {mode === 'local' ? '已选本地路径' : '已选远端路径（支持手动输入）'}
               </label>
               {mode === 'local' && sdkSupported && !showEmptyLocalNoRoots && (
                 <Button

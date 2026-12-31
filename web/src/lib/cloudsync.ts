@@ -516,11 +516,31 @@ export function normalizeLocalPath(raw: string): string {
 export type LocalPathConflictKind =
   | 'duplicate'
   | 'subdir_of_synced_parent'
-  | 'parent_of_synced_subdir';
+  | 'parent_of_synced_subdir'
+  | 'mode_exclusive';
 
 export interface LocalPathConflict {
   kind: LocalPathConflictKind;
+  overlap?: 'duplicate' | 'subdir_of_synced_parent' | 'parent_of_synced_subdir';
   existingTask: SyncTaskItem;
+}
+
+function isLocalUploadMode(mode?: string): boolean {
+  const m = mode?.trim();
+  return m === 'upload_only' || m === 'mirror_upload';
+}
+
+function isLocalDownloadMode(mode?: string): boolean {
+  const m = mode?.trim();
+  return m === 'download_only' || m === 'mirror_download';
+}
+
+function isCrossRemoteOverlapAllowed(modeA?: string, modeB?: string): boolean {
+  if (isLocalUploadMode(modeA) && isLocalUploadMode(modeB)) return true;
+  return (
+    (isLocalUploadMode(modeA) && isLocalDownloadMode(modeB)) ||
+    (isLocalDownloadMode(modeA) && isLocalUploadMode(modeB))
+  );
 }
 
 function isStrictSubPath(child: string, parent: string): boolean {
@@ -536,23 +556,30 @@ export function findLocalPathConflict(
   tasks: SyncTaskItem[] | undefined,
   remoteId?: string,
   excludeTaskId?: string,
+  candidateMode?: string,
 ): LocalPathConflict | null {
   const cand = normalizeLocalPath(candidatePath);
   const rid = remoteId?.trim();
   if (!cand || !rid || !tasks || tasks.length === 0) return null;
+  const checkCrossRemote = Boolean(candidateMode && candidateMode.trim());
   for (const task of tasks) {
-    if (task.remote_id !== rid) continue;
     if (excludeTaskId && task.id === excludeTaskId) continue;
     const existing = normalizeLocalPath(task.local_path);
     if (!existing) continue;
+    let overlap: 'duplicate' | 'subdir_of_synced_parent' | 'parent_of_synced_subdir' | null = null;
     if (cand === existing) {
-      return { kind: 'duplicate', existingTask: task };
+      overlap = 'duplicate';
+    } else if (isStrictSubPath(cand, existing)) {
+      overlap = 'subdir_of_synced_parent';
+    } else if (isStrictSubPath(existing, cand)) {
+      overlap = 'parent_of_synced_subdir';
     }
-    if (isStrictSubPath(cand, existing)) {
-      return { kind: 'subdir_of_synced_parent', existingTask: task };
+    if (!overlap) continue;
+    if (task.remote_id === rid) {
+      return { kind: overlap, overlap, existingTask: task };
     }
-    if (isStrictSubPath(existing, cand)) {
-      return { kind: 'parent_of_synced_subdir', existingTask: task };
+    if (checkCrossRemote && !isCrossRemoteOverlapAllowed(candidateMode, task.mode)) {
+      return { kind: 'mode_exclusive', overlap, existingTask: task };
     }
   }
   return null;
@@ -565,8 +592,17 @@ export function formatLocalPathConflictMessage(
   const existing = conflict.existingTask.local_path;
   const cand = candidatePath ? normalizeLocalPath(candidatePath) : '';
   switch (conflict.kind) {
+    case 'mode_exclusive': {
+      const relation =
+        conflict.overlap === 'subdir_of_synced_parent'
+          ? '位于其同步目录之下'
+          : conflict.overlap === 'parent_of_synced_subdir'
+            ? '包含其同步目录'
+            : '相同';
+      return `本地目录「${cand || existing}」与其他连接的任务目录「${existing}」${relation}，不同云盘共用本地目录时仅支持最多一个「仅下载」/「镜像下载」任务搭配「仅上传」/「镜像上传」任务`;
+    }
     case 'duplicate':
-      return `当前网盘下源目录「${existing}」已存在同步任务，不能重复创建`;
+      return `当前网盘下本地目录「${existing}」已存在同步任务，不能重复创建`;
     case 'subdir_of_synced_parent':
       return cand
         ? `当前网盘下父目录「${existing}」已被同步，子目录「${cand}」禁止嵌套同步`

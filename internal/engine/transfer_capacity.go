@@ -481,6 +481,9 @@ func (s *Scheduler) TaskTransferCapacity(ctx context.Context, taskID string, loc
 	if err != nil {
 		return result
 	}
+	if spec.NetworkInterface != "" {
+		ctx = provider.WithNetworkInterface(ctx, spec.NetworkInterface)
+	}
 	backend, _, err := s.opener.OpenBackend(ctx, spec.RemoteID, spec.RemotePath)
 	if err == nil {
 		defer backend.Close()

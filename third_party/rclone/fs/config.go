@@ -647,6 +647,7 @@ type ConfigInfo struct {
 	TPSLimit                   float64           `config:"tpslimit"`
 	TPSLimitBurst              int               `config:"tpslimit_burst"`
 	BindAddr                   net.IP            `config:"bind_addr"`
+	BindInterface              string            `config:"bind_interface"`
 	DisableFeatures            []string          `config:"disable"`
 	UserAgent                  string            `config:"user_agent"`
 	Immutable                  bool              `config:"immutable"`

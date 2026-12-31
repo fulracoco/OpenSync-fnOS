@@ -210,8 +210,8 @@ export default function TransferLogsPanel({
       return;
     }
     const headers = scope === 'global'
-      ? ['时间', '连接', '源目录', '动作', '文件路径', '大小(Bytes)', '耗时(s)', '状态', '错误信息']
-      : ['时间', '源目录', '动作', '文件路径', '大小(Bytes)', '耗时(s)', '状态', '错误信息'];
+      ? ['时间', '连接', '本地目录', '动作', '文件路径', '大小(Bytes)', '耗时(s)', '状态', '错误信息']
+      : ['时间', '本地目录', '动作', '文件路径', '大小(Bytes)', '耗时(s)', '状态', '错误信息'];
     const rows = logs.map((item) => {
       const taskPath = taskPathMap.get(item.task_id) ?? item.task_id;
       const base = [

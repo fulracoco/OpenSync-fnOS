@@ -17,10 +17,20 @@ jobs:
         id: meta
         run: |
           VERSION="$(tr -d '[:space:]' < VERSION)"
+          if [[ "${VERSION}" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[0-9]+)?$ ]]; then
+            FPK_VERSION="${VERSION}"
+          elif [[ "${VERSION}" =~ ^([0-9]+\.[0-9]+\.[0-9]+).*[\.-]([0-9]+)$ ]]; then
+            FPK_VERSION="${BASH_REMATCH[1]}-${BASH_REMATCH[2]}"
+          elif [[ "${VERSION}" =~ ^([0-9]+\.[0-9]+\.[0-9]+) ]]; then
+            FPK_VERSION="${BASH_REMATCH[1]}"
+          else
+            FPK_VERSION="0.0.0"
+          fi
           COMMIT="$(git rev-parse --short HEAD)"
           BUILD_TIME="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
           {
             echo "version=${VERSION}"
+            echo "fpk_version=${FPK_VERSION}"
             echo "commit=${COMMIT}"
             echo "build_time=${BUILD_TIME}"
           } >> "${GITHUB_OUTPUT}"
@@ -64,15 +74,17 @@ jobs:
           FNPACK_BUILD_FLAGS: --nosign
         run: |
           VERSION="${{ steps.meta.outputs.version }}"
+          FPK_VERSION="${{ steps.meta.outputs.fpk_version }}"
           OUT_DIR="dist/release"
           rm -rf "${OUT_DIR}"
           mkdir -p "${OUT_DIR}"
 
-          ./scripts/stage-fpk.sh x86 dist/bin/linux-amd64/opensync "${VERSION}" dist/fpk-x86
+          ./scripts/stage-fpk.sh x86 dist/bin/linux-amd64/opensync "${FPK_VERSION}" dist/fpk-x86
 
+          FPK_SRC="dist/opensync-${FPK_VERSION}-x86.fpk"
           FPK_NAME="opensync-${VERSION}-x86.fpk"
-          test -s "dist/${FPK_NAME}"
-          cp "dist/${FPK_NAME}" "${OUT_DIR}/${FPK_NAME}"
+          test -s "${FPK_SRC}"
+          cp "${FPK_SRC}" "${OUT_DIR}/${FPK_NAME}"
           cp dist/bin/linux-amd64/opensync "${OUT_DIR}/opensync-linux-amd64"
           (cd "${OUT_DIR}" && sha256sum "${FPK_NAME}" opensync-linux-amd64 > SHA256SUMS)
           ls -la "${OUT_DIR}"

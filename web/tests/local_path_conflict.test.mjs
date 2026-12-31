@@ -73,3 +73,47 @@ test('allows prefix-similar siblings and excludes self when editing', () => {
 test('normalizeLocalPath resolves parent segments and trailing slashes', () => {
   assert.equal(normalizeLocalPath('/vol1/a/../b/'), '/vol1/b');
 });
+
+test('enforces cross-remote mode exclusivity when candidateMode is provided', () => {
+  const sharedTasks = [
+    {
+      id: 't-up-1',
+      remote_id: 'rem-1',
+      local_path: '/vol1/1000/Shared',
+      remote_path: '/Shared',
+      mode: 'upload_only',
+    },
+    {
+      id: 't-down-2',
+      remote_id: 'rem-2',
+      local_path: '/vol1/1000/Shared',
+      remote_path: '/Shared',
+      mode: 'download_only',
+    },
+  ];
+  // Another upload_only on a third remote is allowed alongside upload + download.
+  assert.equal(
+    findLocalPathConflict('/vol1/1000/Shared', sharedTasks, 'rem-3', undefined, 'upload_only'),
+    null,
+  );
+  // A second download_only or mirror_download is rejected.
+  const dupDown = findLocalPathConflict(
+    '/vol1/1000/Shared',
+    sharedTasks,
+    'rem-3',
+    undefined,
+    'download_only',
+  );
+  assert.equal(dupDown?.kind, 'mode_exclusive');
+  assert.match(formatLocalPathConflictMessage(dupDown, '/vol1/1000/Shared'), /最多一个/);
+  // Bidirectional overlapping any task is rejected.
+  const bidi = findLocalPathConflict(
+    '/vol1/1000/Shared/Sub',
+    sharedTasks,
+    'rem-3',
+    undefined,
+    'bidirectional',
+  );
+  assert.equal(bidi?.kind, 'mode_exclusive');
+  assert.equal(bidi?.overlap, 'subdir_of_synced_parent');
+});

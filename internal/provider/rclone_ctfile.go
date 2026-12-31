@@ -53,7 +53,7 @@ func openCtFileWithOpener(ctx context.Context, config map[string]string, proxy s
 	if open == nil {
 		return nil, errors.New("ctfile backend opener is not registered")
 	}
-	httpClient, err := NewHTTPClient(proxy, insecure, 0)
+	httpClient, err := NewHTTPClientForContext(ctx, proxy, insecure, 0)
 	if err != nil {
 		return nil, err
 	}

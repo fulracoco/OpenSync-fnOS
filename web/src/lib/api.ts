@@ -920,6 +920,8 @@ export interface SyncTaskItem {
   dir_delete_min_count?: number;
   /** Master switch: disables every deletion/overwrite confirmation guard for this task. */
   delete_guard_disabled?: boolean;
+  /** Optional Linux egress network interface name (e.g. "eth0", "enp2s0"). Empty uses system routing. */
+  network_interface?: string;
   min_file_size_bytes?: number;
   max_file_size_bytes?: number;
   enabled: boolean;
@@ -932,6 +934,15 @@ export interface SyncTaskItem {
   last_local_scan?: LocalScanInfo;
   last_sync_at: number;
   created_at: number;
+}
+
+export interface NetworkInterfaceInfo {
+  name: string;
+  mac?: string;
+  addrs: string[];
+  up: boolean;
+  running: boolean;
+  is_virtual: boolean;
 }
 
 export interface PathPrecheckIssue {
@@ -1356,11 +1367,17 @@ export const api = {
   },
   getDriverCapabilities: (driver: DriverKey, signal?: AbortSignal) =>
     request<DriverCapabilityReport>(`api/v1/drivers/${encodeURIComponent(driver)}/capabilities`, { signal }),
-  browseRemote: (id: string, path = '', signal?: AbortSignal) =>
-    request<RemoteBrowseResult>(
-      `api/v1/remotes/${encodeURIComponent(id)}/browse${path ? `?path=${encodeURIComponent(path)}` : ''}`,
+  browseRemote: (id: string, path = '', signal?: AbortSignal, networkInterface?: string) => {
+    const qs = new URLSearchParams();
+    if (path) qs.set('path', path);
+    const iface = networkInterface?.trim();
+    if (iface) qs.set('network_interface', iface);
+    const suffix = qs.toString() ? `?${qs.toString()}` : '';
+    return request<RemoteBrowseResult>(
+      `api/v1/remotes/${encodeURIComponent(id)}/browse${suffix}`,
       { signal },
-    ),
+    );
+  },
 
   // Remote OAuth & Cookie Helpers
   startOneDriveDevice: (payload: {
@@ -1803,6 +1820,10 @@ export const api = {
     }),
   getSystemStats: (signal?: AbortSignalArg) =>
     request<SystemStats>('api/v1/system/stats', { signal: unwrapSignal(signal) }),
+  listNetworkInterfaces: (signal?: AbortSignalArg) =>
+    request<{ interfaces: NetworkInterfaceInfo[] }>('api/v1/system/network-interfaces', {
+      signal: unwrapSignal(signal),
+    }),
   triggerCleanup: () =>
     request<CleanupResult>('api/v1/system/maintenance/cleanup', {
       method: 'POST',

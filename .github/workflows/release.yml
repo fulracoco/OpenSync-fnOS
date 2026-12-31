@@ -1,0 +1,237 @@
+name: Release & Pre-release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag (e.g. v0.36.0 or v0.36.0-rc.1; empty defaults to v<VERSION>-pre.<run_number>)"
+        required: false
+        default: ""
+        type: string
+      prerelease:
+        description: "Mark as Pre-release (auto-enabled for tags containing '-')"
+        required: false
+        default: true
+        type: boolean
+      draft:
+        description: "Create as Draft release"
+        required: false
+        default: false
+        type: boolean
+      skip_tests:
+        description: "Skip Go unit tests (only for workflow_dispatch)"
+        required: false
+        default: false
+        type: boolean
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  release:
+    name: Build & Publish Release / Pre-release
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Resolve release metadata
+        id: meta
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          REF_NAME: ${{ github.ref_name }}
+          INPUT_TAG: ${{ inputs.tag }}
+          INPUT_PRERELEASE: ${{ inputs.prerelease }}
+          INPUT_DRAFT: ${{ inputs.draft }}
+          RUN_NUMBER: ${{ github.run_number }}
+        run: |
+          set -euo pipefail
+          BASE_VERSION="$(tr -d '[:space:]' < VERSION)"
+          if [ "${EVENT_NAME}" = "push" ]; then
+            TAG_NAME="${REF_NAME}"
+          else
+            TAG_NAME="$(printf '%s' "${INPUT_TAG}" | tr -d '[:space:]')"
+            if [ -z "${TAG_NAME}" ]; then
+              TAG_NAME="v${BASE_VERSION}-pre.${RUN_NUMBER}"
+            fi
+          fi
+
+          case "${TAG_NAME}" in
+            v*) APP_VERSION="${TAG_NAME#v}" ;;
+            *)
+              APP_VERSION="${TAG_NAME}"
+              TAG_NAME="v${TAG_NAME}"
+              ;;
+          esac
+
+          # fnOS manifest/stage-fpk.sh requires x.y.z or x.y.z-r (numeric revision).
+          if [[ "${APP_VERSION}" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[0-9]+)?$ ]]; then
+            FPK_VERSION="${APP_VERSION}"
+          elif [[ "${APP_VERSION}" =~ ^([0-9]+\.[0-9]+\.[0-9]+).*[\.-]([0-9]+)$ ]]; then
+            FPK_VERSION="${BASH_REMATCH[1]}-${BASH_REMATCH[2]}"
+          elif [[ "${APP_VERSION}" =~ ^([0-9]+\.[0-9]+\.[0-9]+) ]]; then
+            FPK_VERSION="${BASH_REMATCH[1]}"
+          else
+            FPK_VERSION="${BASE_VERSION}"
+          fi
+
+          IS_PRERELEASE="false"
+          if [[ "${APP_VERSION}" == *-* ]]; then
+            IS_PRERELEASE="true"
+          elif [ "${EVENT_NAME}" = "workflow_dispatch" ] && [ "${INPUT_PRERELEASE}" = "true" ]; then
+            IS_PRERELEASE="true"
+          fi
+
+          IS_DRAFT="false"
+          if [ "${EVENT_NAME}" = "workflow_dispatch" ] && [ "${INPUT_DRAFT}" = "true" ]; then
+            IS_DRAFT="true"
+          fi
+
+          COMMIT="$(git rev-parse --short HEAD)"
+          BUILD_TIME="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+
+          {
+            echo "tag_name=${TAG_NAME}"
+            echo "app_version=${APP_VERSION}"
+            echo "fpk_version=${FPK_VERSION}"
+            echo "is_prerelease=${IS_PRERELEASE}"
+            echo "is_draft=${IS_DRAFT}"
+            echo "commit=${COMMIT}"
+            echo "build_time=${BUILD_TIME}"
+          } >> "${GITHUB_OUTPUT}"
+
+          echo "Tag: ${TAG_NAME}"
+          echo "App Version: ${APP_VERSION}"
+          echo "FPK Version: ${FPK_VERSION}"
+          echo "Pre-release: ${IS_PRERELEASE}"
+          echo "Draft: ${IS_DRAFT}"
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Test & build frontend (go:embed assets)
+        working-directory: web
+        run: npm ci && npm test && npm run build
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+
+      - name: Run Go unit tests
+        if: ${{ github.event_name != 'workflow_dispatch' || !inputs.skip_tests }}
+        run: go test -race ./...
+
+      - name: Cross-compile static linux/amd64 and linux/arm64 binaries
+        run: |
+          make build-linux-amd64 build-linux-arm64 \
+            VERSION="${{ steps.meta.outputs.app_version }}" \
+            COMMIT="${{ steps.meta.outputs.commit }}" \
+            BUILD_TIME="${{ steps.meta.outputs.build_time }}"
+
+      - name: Install fnpack CLI
+        env:
+          FNPACK_CLI_URL: ${{ vars.FNPACK_CLI_URL }}
+          DEFAULT_FNPACK_CLI_URL: https://static2.fnnas.com/fnpack/fnpack-1.3.4-linux-amd64
+        run: |
+          FNPACK_URL="${FNPACK_CLI_URL:-${DEFAULT_FNPACK_CLI_URL}}"
+          echo "Downloading fnpack from ${FNPACK_URL}..."
+          curl -fsSL "${FNPACK_URL}" -o /tmp/fnpack
+          chmod +x /tmp/fnpack
+          sudo mv /tmp/fnpack /usr/local/bin/fnpack
+          fnpack --help >/dev/null
+
+      - name: Build x86 & arm FPK packages and checksums
+        env:
+          FNPACK_BUILD_FLAGS: --nosign
+          APP_VERSION: ${{ steps.meta.outputs.app_version }}
+          FPK_VERSION: ${{ steps.meta.outputs.fpk_version }}
+        run: |
+          set -euo pipefail
+          OUT_DIR="dist/release"
+          rm -rf "${OUT_DIR}"
+          mkdir -p "${OUT_DIR}"
+
+          ./scripts/stage-fpk.sh x86 dist/bin/linux-amd64/opensync "${FPK_VERSION}" dist/fpk-x86
+          ./scripts/stage-fpk.sh arm dist/bin/linux-arm64/opensync "${FPK_VERSION}" dist/fpk-arm
+
+          X86_SRC="dist/opensync-${FPK_VERSION}-x86.fpk"
+          ARM_SRC="dist/opensync-${FPK_VERSION}-arm.fpk"
+          test -s "${X86_SRC}"
+          test -s "${ARM_SRC}"
+
+          cp "${X86_SRC}" "${OUT_DIR}/opensync-${APP_VERSION}-x86.fpk"
+          cp "${ARM_SRC}" "${OUT_DIR}/opensync-${APP_VERSION}-arm.fpk"
+          cp dist/bin/linux-amd64/opensync "${OUT_DIR}/opensync-${APP_VERSION}-linux-amd64"
+          cp dist/bin/linux-arm64/opensync "${OUT_DIR}/opensync-${APP_VERSION}-linux-arm64"
+
+          (
+            cd "${OUT_DIR}"
+            sha256sum \
+              "opensync-${APP_VERSION}-x86.fpk" \
+              "opensync-${APP_VERSION}-arm.fpk" \
+              "opensync-${APP_VERSION}-linux-amd64" \
+              "opensync-${APP_VERSION}-linux-arm64" > SHA256SUMS
+          )
+          ls -la "${OUT_DIR}"
+          cat "${OUT_DIR}/SHA256SUMS"
+
+      - name: Upload workflow artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: opensync-${{ steps.meta.outputs.app_version }}
+          path: dist/release/*
+
+      - name: Publish GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG_NAME: ${{ steps.meta.outputs.tag_name }}
+          APP_VERSION: ${{ steps.meta.outputs.app_version }}
+          IS_PRERELEASE: ${{ steps.meta.outputs.is_prerelease }}
+          IS_DRAFT: ${{ steps.meta.outputs.is_draft }}
+        run: |
+          set -euo pipefail
+          NOTES_FILE="dist/RELEASE_NOTES.md"
+          rm -f "${NOTES_FILE}"
+
+          # Extract matching section from CHANGELOG.md if present.
+          if [ -f CHANGELOG.md ]; then
+            awk -v tag="[${TAG_NAME}]" '
+              index($0, "## " tag) == 1 { found=1; next }
+              found && /^## \[/ { exit }
+              found { print }
+            ' CHANGELOG.md > "${NOTES_FILE}"
+          fi
+
+          FLAGS=(
+            --title "OpenSync ${TAG_NAME}"
+            --target "${GITHUB_SHA}"
+          )
+          if [ -s "${NOTES_FILE}" ]; then
+            FLAGS+=(--notes-file "${NOTES_FILE}")
+          else
+            FLAGS+=(--generate-notes)
+          fi
+          if [ "${IS_PRERELEASE}" = "true" ]; then
+            FLAGS+=(--prerelease --latest=false)
+          else
+            FLAGS+=(--latest)
+          fi
+          if [ "${IS_DRAFT}" = "true" ]; then
+            FLAGS+=(--draft)
+          fi
+
+          if gh release view "${TAG_NAME}" >/dev/null 2>&1; then
+            echo "Release ${TAG_NAME} already exists; uploading/replacing assets..."
+            gh release upload "${TAG_NAME}" dist/release/* --clobber
+          else
+            gh release create "${TAG_NAME}" dist/release/* "${FLAGS[@]}"
+          fi

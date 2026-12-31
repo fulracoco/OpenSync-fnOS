@@ -116,7 +116,11 @@ func (f *Factory) openHuaweiDrive(spec RemoteSpec, proxy string, insecure bool, 
 	if err != nil {
 		return nil, err
 	}
-	client, err := NewHTTPClient(proxy, insecure, 0)
+	client, err := NewHTTPClientWithOptions(HTTPClientOptions{
+		ProxyURL:           proxy,
+		NetworkInterface:   spec.NetworkInterface,
+		InsecureSkipVerify: insecure,
+	})
 	if err != nil {
 		return nil, err
 	}

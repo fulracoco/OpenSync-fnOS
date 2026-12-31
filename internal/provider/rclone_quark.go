@@ -164,7 +164,7 @@ func newQuarkFsFor(defaultProvider string) func(ctx context.Context, name, root 
 			}
 		}
 
-		httpClient, err := NewHTTPClient(proxyURL, insecure, 0)
+		httpClient, err := NewHTTPClientForContext(ctx, proxyURL, insecure, 0)
 		if err != nil {
 			return nil, fmt.Errorf("configure %s http client: %w", providerName, err)
 		}

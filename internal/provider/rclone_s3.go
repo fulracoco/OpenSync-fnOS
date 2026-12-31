@@ -262,6 +262,7 @@ func newS3Fs(ctx context.Context, name, root string, m configmap.Mapper) (fs.Fs,
 	disableHTTP2 := parseBoolFlag(disableHTTP2Str)
 	httpClient, err := NewHTTPClientWithOptions(HTTPClientOptions{
 		ProxyURL:           proxyURL,
+		NetworkInterface:   effectiveNetworkInterfaceFromContext(ctx),
 		InsecureSkipVerify: insecure,
 		DisableHTTP2:       disableHTTP2,
 	})

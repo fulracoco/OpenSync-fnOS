@@ -766,13 +766,14 @@ func parseProxySetting(raw string) (*url.URL, error) {
 // HTTPClientOptions configures an isolated provider HTTP client.
 type HTTPClientOptions struct {
 	ProxyURL           string
+	NetworkInterface   string
 	InsecureSkipVerify bool
 	Timeout            time.Duration
 	DisableHTTP2       bool
 }
 
 // NewHTTPClientWithOptions creates an isolated *http.Client with optional proxy,
-// TLS, timeout, and HTTP/2 settings. ProxyURL accepts:
+// egress network interface, TLS, timeout, and HTTP/2 settings. ProxyURL accepts:
 //   - "" (empty): inherits system environment proxy settings (http.ProxyFromEnvironment)
 //   - "direct": disables all proxies including environment variables
 //   - "http://...", "https://...", "socks5://...", "socks5h://...": routes through the specified proxy
@@ -780,6 +781,10 @@ func NewHTTPClientWithOptions(opts HTTPClientOptions) (*http.Client, error) {
 	raw := strings.TrimSpace(opts.ProxyURL)
 	proxy, err := parseProxySetting(raw)
 	if err != nil {
+		return nil, err
+	}
+	iface := strings.TrimSpace(opts.NetworkInterface)
+	if err := ValidateNetworkInterfaceName(iface); err != nil {
 		return nil, err
 	}
 	baseTransport, ok := http.DefaultTransport.(*http.Transport)
@@ -793,6 +798,11 @@ func NewHTTPClientWithOptions(opts HTTPClientOptions) (*http.Client, error) {
 			IdleConnTimeout:       90 * time.Second,
 			MaxIdleConns:          100,
 		}
+	}
+
+	if iface != "" {
+		dialer := newBoundDialer(iface, 30*time.Second, 30*time.Second)
+		transport.DialContext = dialer.DialContext
 	}
 
 	switch {
@@ -825,6 +835,17 @@ func NewHTTPClientWithOptions(opts HTTPClientOptions) (*http.Client, error) {
 func NewHTTPClient(proxyURL string, insecureSkipVerify bool, timeout time.Duration) (*http.Client, error) {
 	return NewHTTPClientWithOptions(HTTPClientOptions{
 		ProxyURL:           proxyURL,
+		InsecureSkipVerify: insecureSkipVerify,
+		Timeout:            timeout,
+	})
+}
+
+// NewHTTPClientForContext creates an isolated *http.Client inheriting any task-level
+// egress network interface carried on ctx (either via WithNetworkInterface or rclone's ConfigInfo).
+func NewHTTPClientForContext(ctx context.Context, proxyURL string, insecureSkipVerify bool, timeout time.Duration) (*http.Client, error) {
+	return NewHTTPClientWithOptions(HTTPClientOptions{
+		ProxyURL:           proxyURL,
+		NetworkInterface:   effectiveNetworkInterfaceFromContext(ctx),
 		InsecureSkipVerify: insecureSkipVerify,
 		Timeout:            timeout,
 	})

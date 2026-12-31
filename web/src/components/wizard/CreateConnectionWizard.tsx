@@ -70,6 +70,7 @@ import { usePersonalVaultFilter } from '../../lib/usePersonalVaultFilter';
 import { useViewport } from '../../lib/useViewport';
 import FileCategoryCheckboxes from '../FileCategoryCheckboxes';
 import MirrorModeNotice from '../MirrorModeNotice';
+import NetworkInterfaceSelect from '../NetworkInterfaceSelect';
 import { CapabilityRecommendations } from '../ProviderCapabilities';
 import ProviderIcon from '../ProviderIcon';
 import {
@@ -220,6 +221,7 @@ export default function CreateConnectionWizard({
   const [rawIgnoreText, setRawIgnoreText] = useState('');
   const [massDeleteThresholdPct, setMassDeleteThresholdPct] = useState(50);
   const [deleteGuardDisabled, setDeleteGuardDisabled] = useState(false);
+  const [networkInterface, setNetworkInterface] = useState('');
   const defaultPollingIntervalSec = nutstore
     ? 3600
     : defaultConnectionPollingIntervalSec(driver, cryptEnabled);
@@ -352,6 +354,7 @@ export default function CreateConnectionWizard({
     setExcludePersonalVault(true);
     setMassDeleteThresholdPct(50);
     setDeleteGuardDisabled(false);
+    setNetworkInterface('');
     setCustomPollingIntervalSec(undefined);
     setBwUpKbps(0);
     setBwDownKbps(0);
@@ -573,7 +576,13 @@ export default function CreateConnectionWizard({
         notify.warning('请选择本地 NAS 授权目录');
         return;
       }
-      const pathConflict = findLocalPathConflict(localPath, existingTasks, draftRemote?.id);
+      const pathConflict = findLocalPathConflict(
+        localPath,
+        existingTasks,
+        draftRemote?.id,
+        undefined,
+        syncMode,
+      );
       if (pathConflict) {
         notify.warning(formatLocalPathConflictMessage(pathConflict, localPath));
         return;
@@ -665,6 +674,7 @@ export default function CreateConnectionWizard({
         max_file_size_bytes: Math.max(0, Math.round(maxFileSizeMB)) * 1024 * 1024,
         mass_delete_threshold: Math.min(1, Math.max(0.1, massDeleteThresholdPct / 100)),
         delete_guard_disabled: deleteGuardDisabled,
+        network_interface: networkInterface.trim(),
         compression_enabled: compressionEnabled,
         compression_mode: compressionEnabled ? compressionMode : '',
         compression_level: compressionEnabled ? compressionLevel : 0,
@@ -717,8 +727,8 @@ export default function CreateConnectionWizard({
   ]);
 
   const localPathConflict = useMemo(
-    () => findLocalPathConflict(localPath, existingTasks, draftRemote?.id),
-    [localPath, existingTasks, draftRemote?.id],
+    () => findLocalPathConflict(localPath, existingTasks, draftRemote?.id, undefined, syncMode),
+    [localPath, existingTasks, draftRemote?.id, syncMode],
   );
 
   const wizardStepTitles = connectionOnly
@@ -976,7 +986,12 @@ export default function CreateConnectionWizard({
                   <Col xs={24} sm={12}>
                     <div style={AUTH_FIELD_STYLE}>
                       <label style={AUTH_LABEL_STYLE}>
-                        {syncMode === 'mirror_download' ? '目标目录' : '源目录'}（NAS 已授权目录）*
+                        {syncMode === 'download_only' || syncMode === 'mirror_download'
+                          ? '目标目录'
+                          : syncMode === 'upload_only' || syncMode === 'mirror_upload'
+                            ? '源目录'
+                            : '本地目录'}
+                        （NAS 已授权目录）*
                       </label>
                       <InputGroup style={{ display: 'flex', width: '100%' }}>
                         <Input
@@ -999,11 +1014,12 @@ export default function CreateConnectionWizard({
                   <Col xs={24} sm={12}>
                     <div style={AUTH_FIELD_STYLE}>
                       <label style={AUTH_LABEL_STYLE}>
-                        {syncMode === 'mirror_upload'
+                        {syncMode === 'upload_only' || syncMode === 'mirror_upload'
                           ? '目标目录'
-                          : syncMode === 'mirror_download'
+                          : syncMode === 'download_only' || syncMode === 'mirror_download'
                             ? '源目录'
-                            : '远程路径'}（云端目录）*
+                            : '远端目录'}
+                        （云端目录）*
                       </label>
                       <InputGroup style={{ display: 'flex', width: '100%' }}>
                         <Input
@@ -1390,16 +1406,21 @@ export default function CreateConnectionWizard({
                       },
                       { key: '连接名称', value: connName.trim() || DRIVER_META[driver].label },
                       {
-                        key: syncMode === 'mirror_download' ? '目标目录（NAS）' : '源目录',
+                        key:
+                          syncMode === 'download_only' || syncMode === 'mirror_download'
+                            ? '目标目录（NAS）'
+                            : syncMode === 'upload_only' || syncMode === 'mirror_upload'
+                              ? '源目录（NAS）'
+                              : '本地目录（NAS）',
                         value: <span className="cs-mono">{localPath}</span>,
                       },
                       {
                         key:
-                          syncMode === 'mirror_upload'
+                          syncMode === 'upload_only' || syncMode === 'mirror_upload'
                             ? '目标目录（云盘）'
-                            : syncMode === 'mirror_download'
+                            : syncMode === 'download_only' || syncMode === 'mirror_download'
                               ? '源目录（云盘）'
-                              : '远程路径',
+                              : '远端目录（云盘）',
                         value: (
                           <span className="cs-mono">
                             {normalizeRemotePathInput(remotePath)}
@@ -1407,6 +1428,14 @@ export default function CreateConnectionWizard({
                         ),
                       },
                       { key: '同步方向', value: SYNOLOGY_MODE_LABELS[syncMode].label },
+                      {
+                        key: '出口网卡',
+                        value: networkInterface.trim() ? (
+                          <span className="cs-mono">{networkInterface.trim()}</span>
+                        ) : (
+                          '跟随系统默认路由'
+                        ),
+                      },
                       {
                         key: '删除策略',
                         value:
@@ -1579,6 +1608,15 @@ export default function CreateConnectionWizard({
 
             {/* Safety & Polling */}
             <div style={AUTH_FIELD_STYLE}>
+              <label style={AUTH_LABEL_STYLE}>指定出口网卡</label>
+              <NetworkInterfaceSelect
+                value={networkInterface}
+                onChange={setNetworkInterface}
+                compact
+              />
+            </div>
+
+            <div style={AUTH_FIELD_STYLE}>
               <div style={AUTH_FIELD_HEADER_STYLE}>
                 <label style={AUTH_LABEL_STYLE}>删除保护总开关</label>
                 <Switch
@@ -1677,6 +1715,8 @@ export default function CreateConnectionWizard({
             remoteName={connName}
             initialPath={pickerMode === 'remote' ? remotePath : localPath}
             existingTasks={existingTasks}
+            candidateMode={syncMode}
+            networkInterface={networkInterface}
             onCancel={() => setPickerMode(null)}
             onSelect={(picked) => {
               if (pickerMode === 'remote') {

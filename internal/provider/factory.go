@@ -29,10 +29,11 @@ import (
 type RemoteSpec struct {
 	ID           string
 	Revision     int64
-	Driver       DriverType
-	Config       map[string]string
-	ProxyURL     string
-	CryptEnabled bool
+	Driver           DriverType
+	Config           map[string]string
+	ProxyURL         string
+	NetworkInterface string
+	CryptEnabled     bool
 	CryptConfig  map[string]string
 	// CompressionEnabled wraps the remote with rclone's compress backend after
 	// any crypt wrapper so plaintext is compressed before it is encrypted.
@@ -437,6 +438,17 @@ func (f *Factory) Open(ctx context.Context, spec RemoteSpec) (Backend, error) {
 	}
 	if err := ValidateProxySetting(effectiveProxy); err != nil {
 		return nil, err
+	}
+	networkIface := strings.TrimSpace(spec.NetworkInterface)
+	if networkIface == "" {
+		networkIface = NetworkInterfaceFromContext(ctx)
+	}
+	if err := ResolveNetworkInterface(networkIface); err != nil {
+		return nil, err
+	}
+	spec.NetworkInterface = networkIface
+	if networkIface != "" {
+		ctx = WithNetworkInterface(ctx, networkIface)
 	}
 	if spec.Driver == DriverSFTP {
 		if err := ValidateSFTPConfig(spec.Config); err != nil {
@@ -886,6 +898,7 @@ func (f *Factory) Open(ctx context.Context, spec RemoteSpec) (Backend, error) {
 		deltaClient,
 		cleanup,
 	)
+	rb.networkInterface = networkIface
 	rb.httpPaced = spec.Driver != DriverSFTP && spec.Driver != DriverSMB
 	if spec.Driver == DriverDropbox {
 		rb.caps = applyDropboxSharedModeCapabilities(rb.caps, spec.Config, remoteRoot)
@@ -969,7 +982,7 @@ func (f *Factory) openDirectQuark(
 		return nil, errors.New("quark backend opener is not registered: call provider.RegisterQuarkOpener first")
 	}
 
-	httpClient, err := NewHTTPClient(effectiveProxy, insecureSkipVerify, 0)
+	httpClient, err := NewHTTPClientForContext(ctx, effectiveProxy, insecureSkipVerify, 0)
 	if err != nil {
 		return nil, fmt.Errorf("configure quark http client: %w", err)
 	}
@@ -1030,7 +1043,7 @@ func (f *Factory) openDirectPan123(
 		return nil, errors.New("pan123 backend opener is not registered: call provider.RegisterPan123Opener first")
 	}
 
-	httpClient, err := NewHTTPClient(effectiveProxy, insecureSkipVerify, 60*time.Second)
+	httpClient, err := NewHTTPClientForContext(ctx, effectiveProxy, insecureSkipVerify, 60*time.Second)
 	if err != nil {
 		return nil, fmt.Errorf("configure pan123 http client: %w", err)
 	}
@@ -1132,7 +1145,7 @@ func (f *Factory) openDirectCloud189(
 	if opener == nil {
 		return nil, errors.New("cloud189 backend opener is not registered: call provider.RegisterCloud189Opener first")
 	}
-	httpClient, err := NewHTTPClient(effectiveProxy, insecureSkipVerify, 0)
+	httpClient, err := NewHTTPClientForContext(ctx, effectiveProxy, insecureSkipVerify, 0)
 	if err != nil {
 		return nil, fmt.Errorf("configure cloud189 http client: %w", err)
 	}
@@ -1197,7 +1210,7 @@ func (f *Factory) openDirectCloud139(
 	if opener == nil {
 		return nil, errors.New("cloud139 backend opener is not registered: call provider.RegisterCloud139Opener first")
 	}
-	httpClient, err := NewHTTPClient(effectiveProxy, insecureSkipVerify, 0)
+	httpClient, err := NewHTTPClientForContext(ctx, effectiveProxy, insecureSkipVerify, 0)
 	if err != nil {
 		return nil, fmt.Errorf("configure cloud139 http client: %w", err)
 	}
@@ -1274,7 +1287,7 @@ func (f *Factory) openDirectPan115(
 	if opener == nil {
 		return nil, errors.New("pan115 backend opener is not registered: call provider.RegisterPan115Opener first")
 	}
-	httpClient, err := NewHTTPClient(effectiveProxy, insecureSkipVerify, 0)
+	httpClient, err := NewHTTPClientForContext(ctx, effectiveProxy, insecureSkipVerify, 0)
 	if err != nil {
 		return nil, fmt.Errorf("configure pan115 http client: %w", err)
 	}
@@ -1347,7 +1360,7 @@ func (f *Factory) openDirectAliyunDrive(
 	if opener == nil {
 		return nil, errors.New("aliyundrive backend opener is not registered: call provider.RegisterAliyunDriveOpener first")
 	}
-	httpClient, err := NewHTTPClient(effectiveProxy, insecureSkipVerify, 0)
+	httpClient, err := NewHTTPClientForContext(ctx, effectiveProxy, insecureSkipVerify, 0)
 	if err != nil {
 		return nil, fmt.Errorf("configure aliyundrive http client: %w", err)
 	}
@@ -1413,7 +1426,7 @@ func (f *Factory) openDirectBaiduPan(
 	if opener == nil {
 		return nil, errors.New("baidupan backend opener is not registered: call provider.RegisterBaiduPanOpener first")
 	}
-	httpClient, err := NewHTTPClient(effectiveProxy, insecureSkipVerify, 0)
+	httpClient, err := NewHTTPClientForContext(ctx, effectiveProxy, insecureSkipVerify, 0)
 	if err != nil {
 		return nil, fmt.Errorf("configure baidupan http client: %w", err)
 	}
@@ -1526,6 +1539,7 @@ func (f *Factory) openDirectS3(
 	disableHTTP2 := parseBoolFlag(spec.Config["disable_http2"])
 	httpClient, err := NewHTTPClientWithOptions(HTTPClientOptions{
 		ProxyURL:           proxyURL,
+		NetworkInterface:   spec.NetworkInterface,
 		InsecureSkipVerify: insecureSkipVerify,
 		DisableHTTP2:       disableHTTP2,
 	})
@@ -1619,7 +1633,7 @@ func (f *Factory) openDirectXunlei(
 	if err != nil {
 		return nil, err
 	}
-	opts.HTTPClient, err = NewHTTPClient(effectiveProxy, insecureSkipVerify, 0)
+	opts.HTTPClient, err = NewHTTPClientForContext(ctx, effectiveProxy, insecureSkipVerify, 0)
 	if err != nil {
 		return nil, fmt.Errorf("configure xunlei http client: %w", err)
 	}
@@ -1657,7 +1671,7 @@ func (f *Factory) openDirectGuangYaPan(
 		return nil, errors.New("guangyapan backend opener is not registered: call provider.RegisterGuangYaPanOpener first")
 	}
 
-	httpClient, err := NewHTTPClient(effectiveProxy, insecureSkipVerify, 0)
+	httpClient, err := NewHTTPClientForContext(ctx, effectiveProxy, insecureSkipVerify, 0)
 	if err != nil {
 		return nil, fmt.Errorf("configure guangyapan http client: %w", err)
 	}
@@ -1719,7 +1733,12 @@ func (f *Factory) buildDeltaClient(
 	}
 	switch spec.Driver {
 	case DriverOneDrive:
-		httpClient, err := NewHTTPClient(effectiveProxy, insecureSkipVerify, 60*time.Second)
+		httpClient, err := NewHTTPClientWithOptions(HTTPClientOptions{
+			ProxyURL:           effectiveProxy,
+			NetworkInterface:   spec.NetworkInterface,
+			InsecureSkipVerify: insecureSkipVerify,
+			Timeout:            60 * time.Second,
+		})
 		if err != nil {
 			return nil, fmt.Errorf("configure onedrive delta http client: %w", err)
 		}
@@ -1736,7 +1755,12 @@ func (f *Factory) buildDeltaClient(
 		}), nil
 
 	case DriverGDrive:
-		httpClient, err := NewHTTPClient(effectiveProxy, insecureSkipVerify, 60*time.Second)
+		httpClient, err := NewHTTPClientWithOptions(HTTPClientOptions{
+			ProxyURL:           effectiveProxy,
+			NetworkInterface:   spec.NetworkInterface,
+			InsecureSkipVerify: insecureSkipVerify,
+			Timeout:            60 * time.Second,
+		})
 		if err != nil {
 			return nil, fmt.Errorf("configure gdrive delta http client: %w", err)
 		}
@@ -1925,7 +1949,7 @@ func (f *Factory) ensureOneDriveDriveMeta(
 		return fmt.Errorf("parse onedrive token for drive discovery: %w", err)
 	}
 
-	httpClient, err := NewHTTPClient(effectiveProxy, insecureSkipVerify, 20*time.Second)
+	httpClient, err := NewHTTPClientForContext(ctx, effectiveProxy, insecureSkipVerify, 20*time.Second)
 	if err != nil {
 		return fmt.Errorf("configure onedrive drive discovery http client: %w", err)
 	}

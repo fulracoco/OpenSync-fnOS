@@ -1517,6 +1517,11 @@ func (s *Server) handleBrowseRemote(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "INVALID_REMOTE_PATH", "远端路径包含不支持的目录段")
 		return
 	}
+	networkIface := strings.TrimSpace(r.URL.Query().Get("network_interface"))
+	if err := provider.ValidateNetworkInterfaceName(networkIface); err != nil {
+		writeError(w, http.StatusBadRequest, "INVALID_NETWORK_INTERFACE", err.Error())
+		return
+	}
 
 	rem, err := s.store.GetRemote(r.Context(), s.cipher, id)
 	if isNotFound(err) {
@@ -1535,6 +1540,9 @@ func (s *Server) handleBrowseRemote(w http.ResponseWriter, r *http.Request) {
 
 	ctx, cancel := context.WithTimeout(r.Context(), 25*time.Second)
 	defer cancel()
+	if networkIface != "" {
+		ctx = provider.WithNetworkInterface(ctx, networkIface)
+	}
 
 	backend, backendPath, smbCryptRoot, err := s.openSMBBrowseBackend(ctx, rem, browsePath, &proxyURL)
 	if err != nil {

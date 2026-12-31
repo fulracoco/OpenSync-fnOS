@@ -537,7 +537,7 @@ export default function ConflictsPanel({
                         )}
 
                         <Text size="small" type="tertiary" className="cs-mono">
-                          {ownerName ? `${ownerName} · ` : ''}源目录：{taskPath}
+                          {ownerName ? `${ownerName} · ` : ''}本地目录：{taskPath}
                         </Text>
 
                         <div className="cs-mobile-card-actions">

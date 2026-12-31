@@ -501,6 +501,9 @@ func (s *Scheduler) executeAudit(runCtx context.Context, tr *taskRuntime, spec T
 		return false
 	}
 
+	if spec.NetworkInterface != "" {
+		runCtx = provider.WithNetworkInterface(runCtx, spec.NetworkInterface)
+	}
 	var (
 		backend      provider.Backend
 		cryptEnabled bool
