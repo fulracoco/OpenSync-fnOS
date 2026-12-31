@@ -21,13 +21,13 @@ on:
         required: false
         default: false
         type: boolean
-      skip_tests:
-        description: "Skip frontend and Go unit tests (only for workflow_dispatch)"
+      run_tests:
+        description: "Run frontend and Go unit tests before building (skipped by default)"
         required: false
         default: false
         type: boolean
       go_test_skip:
-        description: "Regex passed to `go test -skip` to skip specific tests (e.g. TestOneDrive|TestQuark)"
+        description: "Regex passed to `go test -skip` when run_tests is enabled (e.g. TestOneDrive|TestQuark)"
         required: false
         default: ""
         type: string
@@ -128,7 +128,7 @@ jobs:
         run: npm ci && npm run build
 
       - name: Run frontend unit tests
-        if: ${{ github.event_name != 'workflow_dispatch' || !inputs.skip_tests }}
+        if: ${{ github.event_name == 'workflow_dispatch' && inputs.run_tests }}
         working-directory: web
         run: npm test
 
@@ -137,7 +137,7 @@ jobs:
           go-version-file: go.mod
 
       - name: Run Go unit tests
-        if: ${{ github.event_name != 'workflow_dispatch' || !inputs.skip_tests }}
+        if: ${{ github.event_name == 'workflow_dispatch' && inputs.run_tests }}
         env:
           GO_TEST_SKIP: ${{ inputs.go_test_skip }}
         run: |

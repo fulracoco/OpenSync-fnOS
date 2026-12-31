@@ -41,6 +41,9 @@ type NetworkInterfaceInfo struct {
 // or a syntactically valid Linux interface name (1..15 ASCII printable bytes
 // without whitespace or path separators).
 func ValidateNetworkInterfaceName(name string) error {
+	if strings.ContainsAny(name, "\r\n\t\x00") {
+		return fmt.Errorf("网卡名称 %q 包含非法字符", name)
+	}
 	trimmed := strings.TrimSpace(name)
 	if trimmed == "" {
 		return nil
