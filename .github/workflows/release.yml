@@ -22,10 +22,15 @@ on:
         default: false
         type: boolean
       skip_tests:
-        description: "Skip Go unit tests (only for workflow_dispatch)"
+        description: "Skip frontend and Go unit tests (only for workflow_dispatch)"
         required: false
         default: false
         type: boolean
+      go_test_skip:
+        description: "Regex passed to `go test -skip` to skip specific tests (e.g. TestOneDrive|TestQuark)"
+        required: false
+        default: ""
+        type: string
 
 permissions:
   contents: write
@@ -118,9 +123,14 @@ jobs:
         with:
           node-version: "22"
 
-      - name: Test & build frontend (go:embed assets)
+      - name: Install & build frontend (go:embed assets)
         working-directory: web
-        run: npm ci && npm test && npm run build
+        run: npm ci && npm run build
+
+      - name: Run frontend unit tests
+        if: ${{ github.event_name != 'workflow_dispatch' || !inputs.skip_tests }}
+        working-directory: web
+        run: npm test
 
       - uses: actions/setup-go@v5
         with:
@@ -128,7 +138,14 @@ jobs:
 
       - name: Run Go unit tests
         if: ${{ github.event_name != 'workflow_dispatch' || !inputs.skip_tests }}
-        run: go test -race ./...
+        env:
+          GO_TEST_SKIP: ${{ inputs.go_test_skip }}
+        run: |
+          if [ -n "${GO_TEST_SKIP}" ]; then
+            go test -race -skip "${GO_TEST_SKIP}" ./...
+          else
+            go test -race ./...
+          fi
 
       - name: Cross-compile static linux/amd64 and linux/arm64 binaries
         run: |

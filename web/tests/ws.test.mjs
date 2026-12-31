@@ -32,6 +32,10 @@ class FakeWebSocket {
 }
 
 async function flushMicrotasks() {
+  for (let i = 0; i < 12; i += 1) {
+    await Promise.resolve();
+  }
+  await new Promise((resolve) => setImmediate(resolve));
   for (let i = 0; i < 6; i += 1) {
     await Promise.resolve();
   }
