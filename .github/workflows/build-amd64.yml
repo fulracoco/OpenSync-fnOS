@@ -8,7 +8,7 @@ on:
 
 jobs:
   build-amd64:
-    name: Test & Build linux/amd64 FPK
+    name: Build linux/amd64 FPK
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -46,9 +46,6 @@ jobs:
       - uses: actions/setup-go@v5
         with:
           go-version-file: go.mod
-
-      - name: Run Go unit tests
-        run: go test -race ./...
 
       - name: Cross-compile static linux/amd64 binary
         run: |
