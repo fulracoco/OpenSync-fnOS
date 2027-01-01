@@ -1,5 +1,14 @@
 import type { DriverKey, SyncModeKey } from './format';
 
+export const UNAUTHORIZED_EVENT = 'opensync:unauthorized';
+
+export interface AuthStatus {
+  standalone: boolean;
+  authenticated: boolean;
+  needs_setup: boolean;
+  username: string;
+}
+
 export interface ApiError {
   code: string;
   message: string;
@@ -92,6 +101,9 @@ export async function request<T>(path: string, init?: RequestInit, onErrorData?:
     ...init,
     headers,
   });
+  if (resp.status === 401 && !path.replace(/^\/+/, '').startsWith('api/v1/auth/')) {
+    window.dispatchEvent(new CustomEvent(UNAUTHORIZED_EVENT));
+  }
   const text = await resp.text().catch(() => '');
   init?.signal?.throwIfAborted();
   if (resp.ok && (resp.status === 204 || resp.status === 205)) {
@@ -140,6 +152,7 @@ export interface SystemInfo {
   os: string;
   arch: string;
   dev_mode: boolean;
+  standalone_mode?: boolean;
   uptime_sec: number;
   ws_clients: number;
   gateway: {
@@ -1286,6 +1299,28 @@ export function unwrapSignal(arg?: AbortSignalArg): AbortSignal | undefined {
 }
 
 export const api = {
+  auth: {
+    status: (signal?: AbortSignal) => request<AuthStatus>('api/v1/auth/status', { signal }),
+    setup: (payload: { username: string; password: string }) =>
+      request<{ authenticated: boolean; username: string }>('api/v1/auth/setup', {
+        method: 'POST',
+        body: JSON.stringify(payload),
+      }),
+    login: (payload: { username: string; password: string }) =>
+      request<{ authenticated: boolean; username: string }>('api/v1/auth/login', {
+        method: 'POST',
+        body: JSON.stringify(payload),
+      }),
+    logout: () =>
+      request<{ logged_out: boolean }>('api/v1/auth/logout', {
+        method: 'POST',
+      }),
+    changePassword: (payload: { current_password: string; new_password: string }) =>
+      request<{ updated: boolean }>('api/v1/auth/change-password', {
+        method: 'POST',
+        body: JSON.stringify(payload),
+      }),
+  },
   getSystemInfo: (signal?: AbortSignalArg) =>
     request<SystemInfo>('api/v1/system/info', { signal: unwrapSignal(signal) }),
   listFolders: (path = '', signal?: AbortSignal) =>

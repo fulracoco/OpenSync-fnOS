@@ -3,7 +3,9 @@ package config
 import (
 	"crypto/aes"
 	"crypto/cipher"
+	"crypto/hmac"
 	"crypto/rand"
+	"crypto/sha256"
 	"errors"
 	"fmt"
 	"io"
@@ -12,11 +14,15 @@ import (
 	"time"
 )
 
-const masterKeySize = 32
+const (
+	masterKeySize         = 32
+	sessionKeyDomainLabel = "opensync-standalone-session-v1"
+)
 
 // Cipher wraps AES-256-GCM authenticated encryption backed by a local master key file.
 type Cipher struct {
-	aead cipher.AEAD
+	aead       cipher.AEAD
+	sessionKey []byte
 }
 
 // LoadOrCreateCipher loads a 32-byte key from keyPath or creates one with 0600 permissions.
@@ -94,7 +100,21 @@ func LoadOrCreateCipher(keyPath string) (*Cipher, error) {
 	if err != nil {
 		return nil, fmt.Errorf("init gcm: %w", err)
 	}
-	return &Cipher{aead: aead}, nil
+	mac := hmac.New(sha256.New, key)
+	_, _ = mac.Write([]byte(sessionKeyDomainLabel))
+	sessionKey := mac.Sum(nil)
+	return &Cipher{aead: aead, sessionKey: sessionKey}, nil
+}
+
+// SessionKey returns a copy of the domain-separated HMAC key derived from the
+// master key for signing standalone web session cookies.
+func (c *Cipher) SessionKey() []byte {
+	if c == nil || len(c.sessionKey) == 0 {
+		return nil
+	}
+	out := make([]byte, len(c.sessionKey))
+	copy(out, c.sessionKey)
+	return out
 }
 
 func readMasterKey(root *os.Root, name string) ([]byte, error) {

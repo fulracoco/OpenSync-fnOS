@@ -57,20 +57,32 @@ func parseGatewayIDs(uidRaw, gidRaw string) (uint32, int64, error) {
 
 func run() (err error) {
 	var (
-		socketPath    string
-		gatewayUID    string
-		gatewayGID    string
-		listenAddr    string
-		gatewayPrefix string
-		dataDir       string
-		etcDir        string
-		devFoldersRaw string
-		devMode       bool
-		showVersion   bool
+		socketPath     string
+		gatewayUID     string
+		gatewayGID     string
+		listenAddr     string
+		gatewayPrefix  string
+		dataDir        string
+		etcDir         string
+		devFoldersRaw  string
+		foldersRaw     string
+		devMode        bool
+		standaloneMode bool
+		showVersion    bool
 	)
 
-	defaultVar := envOr("TRIM_PKGVAR", "./.dev-data/var")
-	defaultEtc := envOr("TRIM_PKGETC", "./.dev-data/etc")
+	defaultVar := envOr("OPENSYNC_DATA_DIR", envOr("TRIM_PKGVAR", "./.dev-data/var"))
+	defaultEtc := envOr("OPENSYNC_ETC_DIR", envOr("TRIM_PKGETC", "./.dev-data/etc"))
+	defaultListen := envOr("OPENSYNC_LISTEN", "")
+	if defaultListen == "" {
+		if port := strings.TrimSpace(os.Getenv("OPENSYNC_PORT")); port != "" {
+			defaultListen = "0.0.0.0:" + strings.TrimPrefix(port, ":")
+		} else {
+			defaultListen = "127.0.0.1:8080"
+		}
+	}
+	defaultFolders := strings.TrimSpace(os.Getenv("OPENSYNC_FOLDERS"))
+	defaultStandalone := envBool("OPENSYNC_STANDALONE")
 	defaultSock := ""
 	if dest := os.Getenv("TRIM_APPDEST"); dest != "" {
 		defaultSock = filepath.Join(dest, "app.sock")
@@ -79,12 +91,14 @@ func run() (err error) {
 	flag.StringVar(&socketPath, "socket", defaultSock, "Unix domain socket path (production fnOS gateway)")
 	flag.StringVar(&gatewayUID, "gateway-uid", envOr("OPENSYNC_GATEWAY_UID", "0"), "trusted fnOS gateway Unix peer UID")
 	flag.StringVar(&gatewayGID, "gateway-gid", envOr("OPENSYNC_GATEWAY_GID", "-1"), "optional group allowed to connect to the gateway socket")
-	flag.StringVar(&listenAddr, "listen", "127.0.0.1:8080", "TCP listen address (used in --dev mode)")
+	flag.StringVar(&listenAddr, "listen", defaultListen, "TCP listen address (used in --dev or --standalone mode)")
 	flag.StringVar(&gatewayPrefix, "gateway-prefix", "/app/opensync", "fnOS unified gateway path prefix")
 	flag.StringVar(&dataDir, "data-dir", defaultVar, "Persistent data directory (SQLite WAL state.db)")
 	flag.StringVar(&etcDir, "etc-dir", defaultEtc, "Config directory (master.key)")
 	flag.StringVar(&devFoldersRaw, "dev-folders", "", "Comma-separated local folders allowed in --dev mode")
+	flag.StringVar(&foldersRaw, "folders", defaultFolders, "Comma- or colon-separated local folders allowed in --standalone mode")
 	flag.BoolVar(&devMode, "dev", false, "Local development mode (bypasses X-Trim-Isadmin check)")
+	flag.BoolVar(&standaloneMode, "standalone", defaultStandalone, "Standalone/Docker mode (TCP listener with built-in password session auth)")
 	flag.BoolVar(&showVersion, "version", false, "Print version information and exit")
 	flag.Parse()
 
@@ -95,7 +109,7 @@ func run() (err error) {
 
 	var uid uint32
 	var gid int64 = -1
-	if !devMode {
+	if !devMode && !standaloneMode {
 		if strings.TrimSpace(socketPath) == "" {
 			return errors.New("production mode requires the fnOS gateway Unix socket")
 		}
@@ -167,6 +181,12 @@ func run() (err error) {
 		}
 	}
 
+	if standaloneMode {
+		if err := st.BootstrapStandaloneAuth(ctx, envOr("OPENSYNC_ADMIN_USER", "admin"), os.Getenv("OPENSYNC_ADMIN_PASSWORD")); err != nil {
+			return fmt.Errorf("initialize standalone auth: %w", err)
+		}
+	}
+
 	// Install the process-wide transfer memory budget before any buffer pool is
 	// used, then apply the persisted setting (0 = automatic for this device).
 	membudget.InstallRclonePoolLimiter(membudget.Global())
@@ -212,12 +232,18 @@ func run() (err error) {
 		},
 	)
 
-	var devFolders []string
-	if strings.TrimSpace(devFoldersRaw) != "" {
-		devFolders = strings.Split(devFoldersRaw, ",")
+	var allowedFolders []string
+	if strings.TrimSpace(foldersRaw) != "" {
+		allowedFolders = append(allowedFolders, splitFolderList(foldersRaw)...)
 	}
-	fnosMgr := fnos.NewManager(devMode, devFolders)
+	if strings.TrimSpace(devFoldersRaw) != "" {
+		allowedFolders = append(allowedFolders, splitFolderList(devFoldersRaw)...)
+	}
+	fnosMgr := fnos.NewManager(devMode || standaloneMode, allowedFolders)
 	apiServer := api.NewServer(devMode, gatewayPrefix, st, cipher, fnosMgr)
+	if standaloneMode {
+		apiServer.SetStandaloneMode(true)
+	}
 	defer apiServer.Close()
 
 	adapter := api.NewStoreEngineAdapter(st, cipher, factory)
@@ -238,7 +264,7 @@ func run() (err error) {
 	}
 
 	var ln net.Listener
-	if !devMode {
+	if !devMode && !standaloneMode {
 		ln, err = listenGateway(socketPath, uid, gid)
 		if err != nil {
 			return fmt.Errorf("listen unix socket %q: %w", socketPath, err)
@@ -249,7 +275,7 @@ func run() (err error) {
 		if err != nil {
 			return fmt.Errorf("listen tcp %q: %w", listenAddr, err)
 		}
-		slog.Info("opensync listening on tcp", "addr", listenAddr, "dev", devMode, "version", config.Version)
+		slog.Info("opensync listening on tcp", "addr", listenAddr, "dev", devMode, "standalone", standaloneMode, "version", config.Version)
 	}
 
 	started = true
@@ -375,4 +401,34 @@ func envOr(key, fallback string) string {
 		return v
 	}
 	return fallback
+}
+
+func envBool(key string) bool {
+	v := strings.TrimSpace(os.Getenv(key))
+	return strings.EqualFold(v, "true") || v == "1" || strings.EqualFold(v, "yes")
+}
+
+func splitFolderList(raw string) []string {
+	var sep string
+	switch {
+	case strings.Contains(raw, "\n"):
+		sep = "\n"
+	case strings.Contains(raw, ","):
+		sep = ","
+	case strings.Contains(raw, ":"):
+		sep = ":"
+	default:
+		if s := strings.TrimSpace(raw); s != "" {
+			return []string{s}
+		}
+		return nil
+	}
+	parts := strings.Split(raw, sep)
+	out := make([]string, 0, len(parts))
+	for _, p := range parts {
+		if s := strings.TrimSpace(p); s != "" {
+			out = append(out, s)
+		}
+	}
+	return out
 }

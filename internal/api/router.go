@@ -47,6 +47,7 @@ const maxDefaultJSONBytes int64 = 1 << 20
 // Server wires HTTP REST endpoints, WebSocket hub, and embedded React/Semi SPA.
 type Server struct {
 	devMode          bool
+	standaloneMode   bool
 	gatewayPrefix    string
 	startedAt        time.Time
 	store            *store.Store
@@ -217,6 +218,12 @@ func (s *Server) Handler() http.Handler {
 		})
 	})
 
+	// Standalone/Docker authentication endpoints.
+	root.HandleFunc("GET /api/v1/auth/status", s.handleAuthStatus)
+	root.HandleFunc("POST /api/v1/auth/setup", s.handleAuthSetup)
+	root.HandleFunc("POST /api/v1/auth/login", s.handleAuthLogin)
+	root.HandleFunc("POST /api/v1/auth/logout", s.handleAuthLogout)
+
 	protected := http.NewServeMux()
 	// System & Phase 0 fnOS hardware verification endpoints
 	protected.HandleFunc("GET /api/v1/system/info", s.handleSystemInfo)
@@ -332,6 +339,9 @@ func (s *Server) Handler() http.Handler {
 	// Durable notifications, health reporting, credential expiry and automatic backups.
 	s.RegisterDFeatureRoutes(protected)
 
+	// Standalone password management (requires authenticated session)
+	protected.HandleFunc("POST /api/v1/auth/change-password", s.handleAuthChangePassword)
+
 	// Real-time WebSocket stream
 	protected.HandleFunc("POST /api/v1/ws/ticket", s.handleIssueWSTicket)
 	protected.Handle("GET /api/v1/ws", s.wsHub)
@@ -339,7 +349,11 @@ func (s *Server) Handler() http.Handler {
 	// Embedded React + Semi Design SPA
 	protected.Handle("/", webui.Handler())
 
-	root.Handle("/", AdminOnlyMiddleware(s.devMode)(GzipAPIMiddleware(protected)))
+	if s.standaloneMode {
+		root.Handle("/", s.standaloneAuthMiddleware(GzipAPIMiddleware(protected)))
+	} else {
+		root.Handle("/", AdminOnlyMiddleware(s.devMode)(GzipAPIMiddleware(protected)))
+	}
 
 	return StripGatewayPrefix(s.gatewayPrefix)(root)
 }
@@ -375,8 +389,9 @@ func (s *Server) handleSystemInfo(w http.ResponseWriter, r *http.Request) {
 		"go_version":  runtime.Version(),
 		"os":          runtime.GOOS,
 		"arch":        runtime.GOARCH,
-		"dev_mode":    s.devMode,
-		"uptime_sec":  int64(time.Since(s.startedAt).Seconds()),
+		"dev_mode":        s.devMode,
+		"standalone_mode": s.standaloneMode,
+		"uptime_sec":      int64(time.Since(s.startedAt).Seconds()),
 		"ws_clients":  s.wsHub.ClientCount(),
 		"gateway":     ExtractGatewayIdentity(r),
 		"fnos":        s.fnosMgr.Snapshot(),

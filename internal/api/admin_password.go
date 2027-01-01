@@ -107,11 +107,15 @@ func (s *Server) requestUsername(r *http.Request) string {
 	return ""
 }
 
-// confirmAdminPassword re-authenticates the current fnOS administrator and
+// confirmAdminPassword re-authenticates the current administrator and
 // writes the error response itself when it returns false.
 func (s *Server) confirmAdminPassword(w http.ResponseWriter, r *http.Request, password string) bool {
 	if password == "" {
-		writeError(w, http.StatusBadRequest, "ADMIN_PASSWORD_REQUIRED", "请输入 fnOS 管理员密码")
+		msg := "请输入 fnOS 管理员密码"
+		if s.standaloneMode {
+			msg = "请输入管理员密码"
+		}
+		writeError(w, http.StatusBadRequest, "ADMIN_PASSWORD_REQUIRED", msg)
 		return false
 	}
 	if len(password) > adminPasswordMaxBytes || strings.ContainsRune(password, 0) {
@@ -119,17 +123,24 @@ func (s *Server) confirmAdminPassword(w http.ResponseWriter, r *http.Request, pa
 		return false
 	}
 	verify := s.verifyAdminPassword
+	username := ""
 	if verify == nil {
-		if s.devMode {
+		if s.standaloneMode {
+			verify = s.verifyStandalonePassword
+			username = "admin"
+		} else if s.devMode {
 			writeError(w, http.StatusServiceUnavailable, "ADMIN_PASSWORD_UNAVAILABLE", "请通过 fnOS 桌面访问 OpenSync 完成管理员密码验证")
 			return false
+		} else {
+			verify = verifySystemPassword
 		}
-		verify = verifySystemPassword
 	}
-	username := s.requestUsername(r)
-	if !systemUsernameRegexp.MatchString(username) {
-		writeError(w, http.StatusBadRequest, "ADMIN_USER_UNKNOWN", "无法识别当前 fnOS 管理员账号，请从 fnOS 桌面重新打开 OpenSync")
-		return false
+	if !s.standaloneMode {
+		username = s.requestUsername(r)
+		if !systemUsernameRegexp.MatchString(username) {
+			writeError(w, http.StatusBadRequest, "ADMIN_USER_UNKNOWN", "无法识别当前 fnOS 管理员账号，请从 fnOS 桌面重新打开 OpenSync")
+			return false
+		}
 	}
 	guard := &s.adminPasswordGuard
 	if !guard.mu.TryLock() {

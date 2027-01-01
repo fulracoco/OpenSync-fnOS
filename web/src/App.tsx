@@ -24,7 +24,9 @@ import {
   IconAlertTriangle,
   IconChevronDown,
   IconClose,
+  IconExit,
   IconHistory,
+  IconKey,
   IconLock,
   IconMenu,
   IconMoonStroked,
@@ -55,6 +57,7 @@ import { toggleTheme as persistToggleTheme } from './lib/theme';
 import { useViewport } from './lib/useViewport';
 import { useWSStore } from './lib/ws';
 import ActivityPopover from './components/ActivityPopover';
+import { useStandaloneAuth } from './components/AuthGate';
 import ProviderIcon from './components/ProviderIcon';
 import {
   AppShellSkeleton,
@@ -277,6 +280,7 @@ function summarizeRemoteHealth(
 
 export default function App() {
   const queryClient = useQueryClient();
+  const standaloneAuth = useStandaloneAuth();
   const { isMobile, isCompact } = useViewport();
 
   const [darkMode, setDarkMode] = useState<boolean>(
@@ -1011,16 +1015,46 @@ export default function App() {
   );
 
   const renderThemeToggleButton = (tooltipPosition: 'top' | 'topRight') => (
-    <Tooltip content={darkMode ? '切换亮色模式' : '切换暗色模式'} position={tooltipPosition}>
-      <Button
-        size="small"
-        theme="borderless"
-        type="tertiary"
-        icon={darkMode ? <IconSunStroked /> : <IconMoonStroked />}
-        onClick={toggleTheme}
-        aria-label="切换主题"
-      />
-    </Tooltip>
+    <>
+      <Tooltip content={darkMode ? '切换亮色模式' : '切换暗色模式'} position={tooltipPosition}>
+        <Button
+          size="small"
+          theme="borderless"
+          type="tertiary"
+          icon={darkMode ? <IconSunStroked /> : <IconMoonStroked />}
+          onClick={toggleTheme}
+          aria-label="切换主题"
+        />
+      </Tooltip>
+      {standaloneAuth.standalone && (
+        <Dropdown
+          trigger="click"
+          position="topRight"
+          render={
+            <Dropdown.Menu>
+              <Dropdown.Title>{standaloneAuth.username || 'admin'}</Dropdown.Title>
+              <Dropdown.Item icon={<IconKey />} onClick={standaloneAuth.openChangePassword}>
+                修改管理员密码
+              </Dropdown.Item>
+              <Dropdown.Divider />
+              <Dropdown.Item type="danger" icon={<IconExit />} onClick={() => void standaloneAuth.logout()}>
+                退出登录
+              </Dropdown.Item>
+            </Dropdown.Menu>
+          }
+        >
+          <Tooltip content="管理员账号" position={tooltipPosition}>
+            <Button
+              size="small"
+              theme="borderless"
+              type="tertiary"
+              icon={<IconExit />}
+              aria-label="管理员账号"
+            />
+          </Tooltip>
+        </Dropdown>
+      )}
+    </>
   );
 
   const renderRemoteActionButtons = (remote: RemoteItem, health: RemoteHealthSummary) => (

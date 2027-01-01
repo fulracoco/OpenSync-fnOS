@@ -1,0 +1,13 @@
+.git
+.github
+.dev-data
+bin
+dist
+build
+*.fpk
+coverage.out
+perf-report*.json
+web/node_modules
+web/dist
+internal/webui/dist
+*.log

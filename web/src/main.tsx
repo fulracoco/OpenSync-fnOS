@@ -5,6 +5,7 @@ import { Button, Card, Empty, LocaleProvider, Typography } from '@douyinfe/semi-
 import zh_CN from '@douyinfe/semi-ui/lib/es/locale/source/zh_CN';
 import { initTheme } from './lib/theme';
 import './styles.css';
+import AuthGate from './components/AuthGate';
 import App from './App';
 
 declare global {
@@ -104,7 +105,9 @@ ReactDOM.createRoot(rootEl).render(
     <RootErrorBoundary>
       <LocaleProvider locale={zh_CN}>
         <QueryClientProvider client={queryClient}>
-          <App />
+          <AuthGate>
+            <App />
+          </AuthGate>
         </QueryClientProvider>
       </LocaleProvider>
     </RootErrorBoundary>

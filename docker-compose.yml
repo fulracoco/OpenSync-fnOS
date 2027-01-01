@@ -1,0 +1,31 @@
+services:
+  opensync:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    image: opensync:latest
+    container_name: opensync
+    restart: unless-stopped
+    ports:
+      - "${OPENSYNC_PORT:-8080}:${OPENSYNC_PORT:-8080}"
+    environment:
+      # 独立/Docker 模式（内置管理员登录与 Cookie 会话鉴权）
+      OPENSYNC_STANDALONE: "true"
+      # 服务监听端口（同时支持 bridge 端口映射与 host 网络模式）
+      OPENSYNC_PORT: "${OPENSYNC_PORT:-8080}"
+      # 如需自定义绑定网卡，可直接设置 OPENSYNC_LISTEN（优先级高于 OPENSYNC_PORT）
+      # OPENSYNC_LISTEN: "0.0.0.0:8080"
+      # 允许 OpenSync 访问和同步的容器内目录（多个目录可用逗号或冒号分隔）
+      OPENSYNC_FOLDERS: "/sync"
+      # 可选：通过环境变量初始化或重置管理员账号与密码（至少 8 位）
+      # 不设置时，首次打开 Web 界面将引导创建管理员密码
+      # OPENSYNC_ADMIN_USER: "admin"
+      # OPENSYNC_ADMIN_PASSWORD: "change-me-strong-password"
+      TZ: "Asia/Shanghai"
+    volumes:
+      # 持久化数据库（state.db）与运行状态
+      - ./data/var:/data/var
+      # 持久化主加密密钥（master.key，请妥善备份，丢失后无法解密已保存的云盘凭证）
+      - ./data/etc:/data/etc
+      # 挂载需要与云盘同步的宿主机目录
+      - ./sync:/sync
