@@ -4,6 +4,18 @@
 
 ---
 
+## [v0.36.0-beta.5] - 2027-01-01
+
+### 新增功能
+
+- **Docker 化与通用 Linux 独立部署模式（`--standalone`）**：
+  - 新增多阶段 `Dockerfile`、`.dockerignore` 与 `docker-compose.yml`，支持 `linux/amd64` 与 `linux/arm64` 双架构静态镜像，通过 `OPENSYNC_PORT` / `OPENSYNC_LISTEN` 自定义监听端口并动态适配容器健康检查；
+  - 新增独立模式账号密码与 `HttpOnly` 签名 Cookie 会话鉴权（Argon2id 哈希持久化、防爆破限流、支持 `OPENSYNC_ADMIN_USER` / `OPENSYNC_ADMIN_PASSWORD` 初始化与改密吊销旧会话），打通配置导出、自动备份与加密配置导出的二次管理员密码校验；
+  - 前端新增独立模式登录/首次初始化密码页面与管理员菜单（修改密码 / 退出登录），fnOS 原生模式保持零侵入；
+  - 新增 GitHub Actions 多架构镜像发布流水线（`.github/workflows/docker-publish.yml`），支持同步推送至 GHCR 与 Docker Hub。
+
+---
+
 ## [v0.36.0-beta.4] - 2027-01-01
 
 ### 问题修复
